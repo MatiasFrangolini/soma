@@ -308,9 +308,9 @@ impl Engine {
         command: CommandSpec,
         env: &BTreeMap<String, String>,
         cancel: &Arc<AtomicBool>,
-        sample_docker: bool,
+        active_test_jobs: Option<Arc<std::sync::atomic::AtomicUsize>>,
     ) -> Result<FiniteOutcome> {
-        self.execute_internal(command, env, cancel, None, true, sample_docker)
+        self.execute_internal(command, env, cancel, None, true, active_test_jobs)
     }
     pub fn status(&self) -> Status {
         self.state.lock().unwrap().clone()
@@ -649,7 +649,7 @@ impl Engine {
         cancel: &Arc<AtomicBool>,
         readiness: Option<&crate::readiness::Readiness>,
     ) -> Result<u32> {
-        self.execute_internal(command, env, cancel, readiness, false, false)
+        self.execute_internal(command, env, cancel, readiness, false, None)
             .map(|outcome| outcome.exit_code)
     }
     fn execute_internal(
@@ -659,7 +659,7 @@ impl Engine {
         cancel: &Arc<AtomicBool>,
         readiness: Option<&crate::readiness::Readiness>,
         below_normal: bool,
-        sample_docker: bool,
+        active_test_jobs: Option<Arc<std::sync::atomic::AtomicUsize>>,
     ) -> Result<FiniteOutcome> {
         let exe = std::env::current_exe()
             .map_err(|e| e.to_string())?
@@ -747,18 +747,27 @@ impl Engine {
             })
             .collect::<Vec<_>>();
         let docker_stop = Arc::new(AtomicBool::new(false));
-        let docker_peak = Arc::new(Mutex::new((None::<u64>, 0u64)));
-        let docker_sampler = sample_docker.then(|| {
+        let docker_peak = Arc::new(Mutex::new((None::<u64>, 0u64, false)));
+        let docker_sampler = active_test_jobs.map(|counter| {
             let stop = docker_stop.clone();
             let peak = docker_peak.clone();
             let env_copy = env.clone();
             std::thread::spawn(move || {
                 // Sample Testcontainers memory every 5 seconds without blocking the worker loop.
+                // If multiple test jobs overlap, mark docker_shared so historical calibration does not attribute another job's containers.
                 let mut next = Instant::now() + Duration::from_secs(3);
                 while !stop.load(Ordering::Relaxed) {
+                    if counter.load(Ordering::Relaxed) > 1 {
+                        peak.lock().unwrap().2 = true;
+                    }
                     if Instant::now() >= next {
+                        let shared_before = counter.load(Ordering::Relaxed) > 1;
                         if let Some(bytes) = crate::resources::sample_testcontainers_memory(&env_copy) {
+                            let shared_after = counter.load(Ordering::Relaxed) > 1;
                             let mut guard = peak.lock().unwrap();
+                            if shared_before || shared_after {
+                                guard.2 = true;
+                            }
                             if bytes > 0 {
                                 guard.0 = Some(bytes.max(guard.0.unwrap_or(0)));
                             }
@@ -856,6 +865,7 @@ impl Engine {
             let guard = docker_peak.lock().unwrap();
             usage.sampled_peak_docker_bytes = guard.0;
             usage.docker_samples = guard.1;
+            usage.docker_shared = guard.2;
         }
         usage.accounting(worker.job.0 as HANDLE);
         self.state.lock().unwrap().resource_usage.push(usage);

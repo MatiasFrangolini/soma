@@ -11,7 +11,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Condvar, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -213,6 +213,7 @@ struct State {
     ready: VecDeque<String>,
     active_checkouts: BTreeSet<PathBuf>,
     active_allocated_cores: BTreeMap<String, u32>,
+    active_allocated_ram_mb: BTreeMap<String, u64>,
     closing: bool,
     history_error: Option<String>,
     archive: Option<crate::job_history::Archive>,
@@ -238,6 +239,7 @@ pub struct Jobs {
     state: Mutex<State>,
     changed: Condvar,
     preparing: AtomicBool,
+    active_test_jobs: Arc<AtomicUsize>,
     concurrency: usize,
 }
 pub(crate) fn split_property(args: &[String]) -> Option<Value> {
@@ -480,6 +482,7 @@ impl Jobs {
             ready: VecDeque::new(),
             active_checkouts: BTreeSet::new(),
             active_allocated_cores: BTreeMap::new(),
+            active_allocated_ram_mb: BTreeMap::new(),
             closing: false,
             history_error: archive.as_ref().err().cloned(),
             archive: archive.ok(),
@@ -536,6 +539,7 @@ impl Jobs {
             state: Mutex::new(state),
             changed: Condvar::new(),
             preparing: AtomicBool::new(false),
+            active_test_jobs: Arc::new(AtomicUsize::new(0)),
             concurrency,
         });
         {
@@ -1074,6 +1078,7 @@ impl Jobs {
             let mut state = self.state.lock().unwrap();
             state.active_checkouts.remove(&plan.project.directory);
             state.active_allocated_cores.remove(&id);
+            state.active_allocated_ram_mb.remove(&id);
             state.account_checkout_wait();
             self.changed.notify_all();
         }
@@ -1095,20 +1100,25 @@ impl Jobs {
                 if ws == 0 {
                     return None;
                 }
-                let total = ws.saturating_add(usage.sampled_peak_docker_bytes.unwrap_or(0));
-                let forks = entry
+                let docker = if usage.docker_shared {
+                    0
+                } else {
+                    usage.sampled_peak_docker_bytes.unwrap_or(0)
+                };
+                let total = ws.saturating_add(docker);
+                let slots = entry
                     .record
                     .resource_budget
                     .as_ref()
-                    .map(|budget| budget.forks)
+                    .map(|budget| budget.effective_slots)
                     .unwrap_or(1)
                     .max(1);
-                Some((entry.record.finished_at_ms.unwrap_or(0), total, forks))
+                Some((entry.record.finished_at_ms.unwrap_or(0), total, slots))
             })
             .collect();
         samples.sort_by(|a, b| b.0.cmp(&a.0));
         samples.truncate(10);
-        let pairs: Vec<(u64, u32)> = samples.into_iter().map(|(_, bytes, forks)| (bytes, forks)).collect();
+        let pairs: Vec<(u64, u32)> = samples.into_iter().map(|(_, bytes, slots)| (bytes, slots)).collect();
         crate::resources::estimate_ram_per_fork_mb(&pairs)
     }
     fn execute(
@@ -1140,28 +1150,45 @@ impl Jobs {
         let (event_token, prepared, budget) = {
             let mut state = self.state.lock().unwrap();
             let active_cores: u32 = state.active_allocated_cores.values().copied().sum();
+            let active_reserved_ram_mb: u64 = state
+                .active_allocated_ram_mb
+                .values()
+                .copied()
+                .fold(0u64, u64::saturating_add);
             let historical_ram_per_fork_mb = if request.kind == "test" {
                 Self::historical_ram_per_fork_mb(&state, &plan.project.id)
             } else {
                 None
             };
             let host = crate::resources::host_resources();
+            let explicit_threads = parse_explicit_threads(&plan.args, host.logical_cores);
+            let explicit_forks = parse_explicit_forks(&plan.args, host.logical_cores);
             let budget = crate::resources::calculate_budget(&crate::resources::BudgetInput {
                 kind: request.kind.clone(),
                 host,
                 active_cores,
+                active_reserved_ram_mb,
                 reserve_ram_mb: plan.ram_reserve_mb,
                 historical_ram_per_fork_mb,
                 parallel_safe: plan.parallel_safe,
                 max_forks: plan.max_forks,
+                module_count: plan.modules.len().min(u32::MAX as usize) as u32,
+                explicit_threads,
+                explicit_forks,
                 serial: plan.serial,
             });
             let claimed_cores = if request.kind == "build" {
                 budget.free_cores
             } else {
-                budget.forks
+                budget.effective_slots
+            };
+            let claimed_ram_mb = if request.kind == "test" {
+                (budget.effective_slots as u64).saturating_mul(budget.ram_per_fork_mb)
+            } else {
+                0
             };
             state.active_allocated_cores.insert(id.into(), claimed_cores);
+            state.active_allocated_ram_mb.insert(id.into(), claimed_ram_mb);
             let entry = state.entries.get(id).ok_or("Trabajo vencido")?;
             (entry.event_token.clone(), entry.prepared, budget)
         };
@@ -1224,7 +1251,22 @@ impl Jobs {
             return Err("Trabajo cancelado antes de iniciar Maven".into());
         }
         let clock = Instant::now();
-        let result = runner.execute_finite(command, &plan.environment, cancel, request.kind == "test");
+        struct ActiveTestGuard(Option<Arc<AtomicUsize>>);
+        impl Drop for ActiveTestGuard {
+            fn drop(&mut self) {
+                if let Some(counter) = &self.0 {
+                    counter.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let test_counter = if request.kind == "test" {
+            self.active_test_jobs.fetch_add(1, Ordering::SeqCst);
+            Some(self.active_test_jobs.clone())
+        } else {
+            None
+        };
+        let _active_test_guard = ActiveTestGuard(test_counter.clone());
+        let result = runner.execute_finite(command, &plan.environment, cancel, test_counter);
         {
             let mut state = self.state.lock().unwrap();
             self.update(&mut state, id, |entry| {
@@ -1561,6 +1603,59 @@ pub fn maven_child() -> i32 {
     }
 }
 
+fn parse_explicit_threads(args: &[String], logical_cores: u32) -> Option<u32> {
+    let mut i = 0;
+    let mut last = None;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-T" | "--threads") {
+            if let Some(next) = args.get(i + 1) {
+                if let Some(n) = crate::resources::parse_maven_count(next, logical_cores) {
+                    last = Some(n);
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--threads=") {
+            if let Some(n) = crate::resources::parse_maven_count(val, logical_cores) {
+                last = Some(n);
+            }
+        } else if let Some(val) = arg.strip_prefix("-T").filter(|v| !v.is_empty()) {
+            if let Some(n) = crate::resources::parse_maven_count(val, logical_cores) {
+                last = Some(n);
+            }
+        }
+        i += 1;
+    }
+    last
+}
+
+fn parse_explicit_forks(args: &[String], logical_cores: u32) -> Option<u32> {
+    let mut i = 0;
+    let mut last = None;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg
+            .strip_prefix("-DforkCount=")
+            .or_else(|| arg.strip_prefix("--define=forkCount="))
+        {
+            if let Some(n) = crate::resources::parse_maven_count(val, logical_cores) {
+                last = Some(n);
+            }
+        } else if matches!(arg, "-D" | "--define") {
+            if let Some(val) = args.get(i + 1).and_then(|next| next.strip_prefix("forkCount=")) {
+                if let Some(n) = crate::resources::parse_maven_count(val, logical_cores) {
+                    last = Some(n);
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    last
+}
+
 fn has_threads_arg(args: &[String]) -> bool {
     args.iter().any(|arg| {
         arg == "-T"
@@ -1589,13 +1684,21 @@ fn has_fork_count_arg(args: &[String]) -> bool {
     false
 }
 
-fn strip_fork_count_args(args: &[String]) -> Vec<String> {
+fn strip_serial_overrides(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        if arg.starts_with("-DforkCount=") || arg.starts_with("--define=forkCount=") {
+        if arg.starts_with("-DforkCount=")
+            || arg.starts_with("--define=forkCount=")
+            || arg.starts_with("--threads=")
+            || (arg.starts_with("-T") && arg.len() > 2)
+        {
             i += 1;
+            continue;
+        }
+        if matches!(arg, "-T" | "--threads") {
+            i += 2;
             continue;
         }
         if matches!(arg, "-D" | "--define")
@@ -1623,7 +1726,7 @@ pub(crate) fn apply_budget_args(
     budget: &crate::resources::ResourceBudget,
 ) -> Vec<String> {
     let mut out = if kind == "test" && budget.serial {
-        strip_fork_count_args(args)
+        strip_serial_overrides(args)
     } else {
         args.to_vec()
     };
@@ -1636,8 +1739,14 @@ pub(crate) fn apply_budget_args(
         }
     } else if budget.serial {
         out.push("-DforkCount=1".into());
-    } else if !has_fork_count_arg(&out) {
-        out.push(format!("-DforkCount={}", budget.forks));
+    } else {
+        if !has_threads_arg(&out) && budget.threads > 1 {
+            out.push("-T".into());
+            out.push(budget.threads.to_string());
+        }
+        if !has_fork_count_arg(&out) {
+            out.push(format!("-DforkCount={}", budget.forks));
+        }
     }
     out
 }
@@ -1647,14 +1756,20 @@ mod budget_arg_tests {
     use super::*;
     use crate::resources::ResourceBudget;
 
-    fn sample_budget(forks: u32, serial: bool, build_threads: Option<&str>) -> ResourceBudget {
+    fn sample_budget(threads: u32, forks: u32, serial: bool, build_threads: Option<&str>) -> ResourceBudget {
         ResourceBudget {
+            slots: threads * forks,
+            threads,
             forks,
+            effective_threads: threads,
+            effective_forks: forks,
+            effective_slots: threads * forks,
             build_threads: build_threads.map(str::to_owned),
             serial,
             parallel_safe: !serial,
             max_forks: None,
             free_ram_mb: 10240,
+            active_reserved_ram_mb: 0,
             reserve_ram_mb: 3584,
             ram_per_fork_mb: 1536,
             ram_per_fork_source: "default".into(),
@@ -1664,25 +1779,29 @@ mod budget_arg_tests {
     }
 
     #[test]
-    fn injects_fork_count_for_tests_without_overriding_explicit_value() {
-        let budget = sample_budget(4, false, None);
-        let injected = apply_budget_args(&["test".into()], "test", &budget);
-        assert!(injected.contains(&"-DforkCount=4".into()));
+    fn injects_threads_and_fork_count_for_tests_without_overriding_explicit_values() {
+        let single = sample_budget(1, 4, false, None);
+        let injected = apply_budget_args(&["test".into()], "test", &single);
+        assert_eq!(injected, vec!["test", "-DforkCount=4"]);
 
-        let preserved = apply_budget_args(&["-DforkCount=2".into(), "test".into()], "test", &budget);
-        assert_eq!(preserved, vec!["-DforkCount=2", "test"]);
+        let multi = sample_budget(3, 3, false, None);
+        let injected_multi = apply_budget_args(&["verify".into()], "test", &multi);
+        assert_eq!(injected_multi, vec!["verify", "-T", "3", "-DforkCount=3"]);
+
+        let preserved = apply_budget_args(&["-T2".into(), "-DforkCount=2".into(), "test".into()], "test", &multi);
+        assert_eq!(preserved, vec!["-T2", "-DforkCount=2", "test"]);
     }
 
     #[test]
-    fn serial_overrides_existing_fork_count() {
-        let budget = sample_budget(1, true, None);
-        let result = apply_budget_args(&["-DforkCount=4".into(), "verify".into()], "test", &budget);
+    fn serial_overrides_existing_fork_count_and_threads() {
+        let budget = sample_budget(1, 1, true, None);
+        let result = apply_budget_args(&["-T".into(), "3".into(), "-DforkCount=4".into(), "verify".into()], "test", &budget);
         assert_eq!(result, vec!["verify", "-DforkCount=1"]);
     }
 
     #[test]
     fn build_adds_threads_when_absent_and_preserves_explicit_threads() {
-        let budget = sample_budget(1, false, Some("1C"));
+        let budget = sample_budget(12, 1, false, Some("1C"));
         let injected = apply_budget_args(&["compile".into()], "build", &budget);
         assert_eq!(injected, vec!["compile", "-T", "1C"]);
 

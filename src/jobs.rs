@@ -11,7 +11,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Condvar, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -132,6 +132,8 @@ pub struct Record {
     pub timings: Timings,
     #[serde(default)]
     pub resource_usage: Option<crate::resources::TreeUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_budget: Option<crate::resources::ResourceBudget>,
     pub evidence: Evidence,
 }
 #[derive(Clone, Deserialize)]
@@ -142,6 +144,8 @@ pub struct Request {
     pub kind: String,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
+    pub serial: bool,
 }
 #[derive(Clone)]
 struct Plan {
@@ -155,6 +159,10 @@ struct Plan {
     args: Vec<String>,
     adapter: Option<CommandSpec>,
     adapter_digest: String,
+    parallel_safe: Option<bool>,
+    max_forks: Option<u32>,
+    ram_reserve_mb: u64,
+    serial: bool,
     key: String,
     observed: PlanTimings,
 }
@@ -167,6 +175,8 @@ pub struct MavenRequest {
     pub data_directory: PathBuf,
     pub job_id: String,
     pub event_token: String,
+    pub kind: String,
+    pub budget: crate::resources::ResourceBudget,
 }
 struct Entry {
     signals: Option<crate::job_signal::Signals>,
@@ -202,6 +212,8 @@ struct State {
     preparing: VecDeque<String>,
     ready: VecDeque<String>,
     active_checkouts: BTreeSet<PathBuf>,
+    active_allocated_cores: BTreeMap<String, u32>,
+    active_allocated_ram_mb: BTreeMap<String, u64>,
     closing: bool,
     history_error: Option<String>,
     archive: Option<crate::job_history::Archive>,
@@ -227,6 +239,7 @@ pub struct Jobs {
     state: Mutex<State>,
     changed: Condvar,
     preparing: AtomicBool,
+    active_test_jobs: Arc<AtomicUsize>,
     concurrency: usize,
 }
 pub(crate) fn split_property(args: &[String]) -> Option<Value> {
@@ -403,9 +416,20 @@ fn plan(store: &Store, request: &Request, inventory: &crate::inventory::Inventor
         return Err("El checkout no contiene pom.xml".into());
     }
     let clock = Instant::now();
-    let environment = model::environment(&project, &config)?;
+    let mut environment = model::environment(&project, &config)?;
+    model::ensure_fast_maven_opts(&mut environment);
     observed.environment_ms = ms(clock);
-    let wrapper = if project.directory.join("mvnw.cmd").is_file() {
+    let wrapper = if settings.maven_daemon == Some(true) {
+        model::find_executable("mvnd", &environment)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                if project.directory.join("mvnw.cmd").is_file() {
+                    project.directory.join("mvnw.cmd").to_string_lossy().into()
+                } else {
+                    "mvn.cmd".into()
+                }
+            })
+    } else if project.directory.join("mvnw.cmd").is_file() {
         project.directory.join("mvnw.cmd").to_string_lossy().into()
     } else {
         "mvn.cmd".into()
@@ -430,6 +454,7 @@ fn plan(store: &Store, request: &Request, inventory: &crate::inventory::Inventor
     observed.fingerprint = timings;
     digest.update(fingerprint);
     digest.update(&request.kind);
+    digest.update(if request.serial { b"serial:1" } else { b"serial:0" });
     digest.update(serde_json::to_vec(&args).map_err(|e| e.to_string())?);
     digest.update(&adapter_digest);
     if let Some(digest_value) = wrapper_digest {
@@ -445,6 +470,12 @@ fn plan(store: &Store, request: &Request, inventory: &crate::inventory::Inventor
         args,
         adapter: settings.job_adapter,
         adapter_digest,
+        parallel_safe: test.parallel_safe,
+        max_forks: test.max_forks,
+        ram_reserve_mb: settings
+            .job_ram_reserve_mb
+            .unwrap_or(crate::resources::DEFAULT_RAM_RESERVE_MB),
+        serial: request.serial,
         key: format!("{:x}", digest.finalize()),
         observed,
     })
@@ -461,6 +492,8 @@ impl Jobs {
             preparing: VecDeque::new(),
             ready: VecDeque::new(),
             active_checkouts: BTreeSet::new(),
+            active_allocated_cores: BTreeMap::new(),
+            active_allocated_ram_mb: BTreeMap::new(),
             closing: false,
             history_error: archive.as_ref().err().cloned(),
             archive: archive.ok(),
@@ -517,6 +550,7 @@ impl Jobs {
             state: Mutex::new(state),
             changed: Condvar::new(),
             preparing: AtomicBool::new(false),
+            active_test_jobs: Arc::new(AtomicUsize::new(0)),
             concurrency,
         });
         {
@@ -636,6 +670,7 @@ impl Jobs {
             error: None,
             timings: Timings::default(),
             resource_usage: None,
+            resource_budget: None,
             evidence: Evidence::default(),
         };
         if let Err(error) = self.persist(&record) {
@@ -761,6 +796,45 @@ impl Jobs {
         self.prune(&mut state, LOG_BUDGET);
         self.changed.notify_all();
         json!({"ok":true,"job_id":canonical,"participants":remaining})
+    }
+    pub fn cancel(&self, id: &str, force: bool) -> Value {
+        let mut state = self.state.lock().unwrap();
+        let Some(canonical) = Self::resolve(&state, id) else {
+            return crate::error("Trabajo no encontrado");
+        };
+        let Some(entry) = state.entries.get_mut(&canonical) else {
+            return crate::error("Trabajo vencido");
+        };
+        if terminal(&entry.record.state) {
+            return json!({"ok":true,"job_id":canonical,"state":entry.record.state,"already_finished":true});
+        }
+        let participants = entry.participants.len();
+        if participants > 1 && !force {
+            return json!({
+                "ok": false,
+                "code": "multiple_participants",
+                "job_id": canonical,
+                "participants": participants,
+                "error": "El trabajo tiene múltiples participantes activos; usá --force para cancelarlo o jobs release con tu --participant"
+            });
+        }
+        entry.cancel.store(true, Ordering::SeqCst);
+        if entry.record.state == "preparing" || entry.plan.is_some() {
+            entry.record.state = "cancelled".into();
+            entry.record.finished_at_ms = Some(utc_ms());
+            entry.record.timings.total_ms = Some(ms(entry.accepted));
+            entry.plan = None;
+            entry.request = None;
+            entry.participants.clear();
+        } else {
+            entry.record.state = "cancelling".into();
+        }
+        let current_state = entry.record.state.clone();
+        let _ = self.persist(&entry.record);
+        entry.notify();
+        self.prune(&mut state, LOG_BUDGET);
+        self.changed.notify_all();
+        json!({"ok":true,"job_id":canonical,"state":current_state,"cancelled":true,"forced":force})
     }
     pub fn shutdown(&self) {
         let mut state = self.state.lock().unwrap();
@@ -960,7 +1034,15 @@ impl Jobs {
             };
             let result = lease.and_then(|_lease| self.execute(&id, &plan, &request, &cancel));
             match result {
-                Ok((code, evidence, changed)) => {
+                Ok((outcome, evidence, changed, quiet_maven)) => {
+                    let code = outcome.exit_code;
+                    let maven_incomplete = code == 0
+                        && !quiet_maven
+                        && outcome.saw_maven_banner
+                        && !outcome.saw_build_success;
+                    let abnormal = outcome.abnormal_exit
+                        || (outcome.saw_build_failure && code == 0)
+                        || maven_incomplete;
                     {
                         let mut state = self.state.lock().unwrap();
                         self.update(&mut state, &id, |entry| {
@@ -970,22 +1052,28 @@ impl Jobs {
                                 entry.runner.as_ref().is_some_and(|r| r.status().forced);
                         });
                     }
-                    let state = if cancel.load(Ordering::SeqCst) {
-                        "cancelled"
+                    let (state_name, error) = if cancel.load(Ordering::SeqCst) {
+                        ("cancelled", None)
+                    } else if abnormal {
+                        let reason = if outcome.abnormal_exit {
+                            "Un proceso del árbol Maven terminó de forma anormal; el resultado no puede darse por aprobado"
+                        } else if outcome.saw_build_failure {
+                            "Maven reportó BUILD FAILURE pero terminó con código 0; el resultado no puede darse por aprobado"
+                        } else {
+                            "Maven finalizó con código 0 sin completar el build (falta BUILD SUCCESS); el resultado no puede darse por aprobado"
+                        };
+                        ("interrupted", Some(reason.into()))
                     } else if changed {
-                        "invalidated"
+                        (
+                            "invalidated",
+                            Some("Las entradas o condiciones cambiaron durante el trabajo".into()),
+                        )
                     } else if code == 0 {
-                        "completed"
+                        ("completed", None)
                     } else {
-                        "failed"
+                        ("failed", None)
                     };
-                    self.finish(
-                        &id,
-                        state,
-                        changed.then(|| {
-                            "Las entradas o condiciones cambiaron durante el trabajo".into()
-                        }),
-                    );
+                    self.finish(&id, state_name, error);
                 }
                 Err(error) => {
                     let state = if cancel.load(Ordering::SeqCst) {
@@ -1000,9 +1088,49 @@ impl Jobs {
             }
             let mut state = self.state.lock().unwrap();
             state.active_checkouts.remove(&plan.project.directory);
+            state.active_allocated_cores.remove(&id);
+            state.active_allocated_ram_mb.remove(&id);
             state.account_checkout_wait();
             self.changed.notify_all();
         }
+    }
+    fn historical_ram_per_fork_mb(state: &State, project: &str) -> Option<u64> {
+        let mut samples: Vec<(u64, u64, u32)> = state
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.record.canonical_job_id.is_none()
+                    && entry.record.project == project
+                    && entry.record.kind == "test"
+                    && terminal(&entry.record.state)
+                    && entry.record.evidence.executed > 0
+            })
+            .filter_map(|entry| {
+                let usage = entry.record.resource_usage.as_ref()?;
+                let ws = usage.sampled_peak_private_working_set_bytes?;
+                if ws == 0 {
+                    return None;
+                }
+                let docker = if usage.docker_shared {
+                    0
+                } else {
+                    usage.sampled_peak_docker_bytes.unwrap_or(0)
+                };
+                let total = ws.saturating_add(docker);
+                let slots = entry
+                    .record
+                    .resource_budget
+                    .as_ref()
+                    .map(|budget| budget.effective_slots)
+                    .unwrap_or(1)
+                    .max(1);
+                Some((entry.record.finished_at_ms.unwrap_or(0), total, slots))
+            })
+            .collect();
+        samples.sort_by(|a, b| b.0.cmp(&a.0));
+        samples.truncate(10);
+        let pairs: Vec<(u64, u32)> = samples.into_iter().map(|(_, bytes, slots)| (bytes, slots)).collect();
+        crate::resources::estimate_ram_per_fork_mb(&pairs)
     }
     fn execute(
         &self,
@@ -1010,7 +1138,7 @@ impl Jobs {
         plan: &Plan,
         request: &Request,
         cancel: &Arc<AtomicBool>,
-    ) -> Result<(u32, Evidence, bool)> {
+    ) -> Result<(crate::engine::FiniteOutcome, Evidence, bool, bool)> {
         if cancel.load(Ordering::SeqCst) { return Err("Trabajo cancelado antes de iniciar Maven".into()); }
         let verification = Instant::now();
         let verified = crate::jobs::plan(&self.store, request, &self.inventory, &plan.input_roots)?;
@@ -1030,13 +1158,54 @@ impl Jobs {
             .parent()
             .ok_or("Directorio de Soma inválido")?
             .join("soma-cli.exe");
-        let (event_token, prepared) = {
-            let state = self.state.lock().unwrap();
+        let (event_token, prepared, budget) = {
+            let mut state = self.state.lock().unwrap();
+            let active_cores: u32 = state.active_allocated_cores.values().copied().sum();
+            let active_reserved_ram_mb: u64 = state
+                .active_allocated_ram_mb
+                .values()
+                .copied()
+                .fold(0u64, u64::saturating_add);
+            let historical_ram_per_fork_mb = if request.kind == "test" {
+                Self::historical_ram_per_fork_mb(&state, &plan.project.id)
+            } else {
+                None
+            };
+            let host = crate::resources::host_resources();
+            let explicit_threads = parse_explicit_threads(&plan.args, host.logical_cores);
+            let explicit_forks = parse_explicit_forks(&plan.args, host.logical_cores);
+            let budget = crate::resources::calculate_budget(&crate::resources::BudgetInput {
+                kind: request.kind.clone(),
+                host,
+                active_cores,
+                active_reserved_ram_mb,
+                reserve_ram_mb: plan.ram_reserve_mb,
+                historical_ram_per_fork_mb,
+                parallel_safe: plan.parallel_safe,
+                max_forks: plan.max_forks,
+                module_count: plan.modules.len().min(u32::MAX as usize) as u32,
+                explicit_threads,
+                explicit_forks,
+                serial: plan.serial,
+            });
+            let claimed_cores = if request.kind == "build" {
+                budget.free_cores
+            } else {
+                budget.effective_slots
+            };
+            let claimed_ram_mb = if request.kind == "test" {
+                (budget.effective_slots as u64).saturating_mul(budget.ram_per_fork_mb)
+            } else {
+                0
+            };
+            state.active_allocated_cores.insert(id.into(), claimed_cores);
+            state.active_allocated_ram_mb.insert(id.into(), claimed_ram_mb);
             let entry = state.entries.get(id).ok_or("Trabajo vencido")?;
-            (entry.event_token.clone(), entry.prepared)
+            (entry.event_token.clone(), entry.prepared, budget)
         };
-        let mut args = plan.args.clone();
+        let mut args = apply_budget_args(&plan.args, &request.kind, &budget);
         args.push(format!("-Dsurefire.reportNameSuffix={id}"));
+        let quiet_maven = is_quiet_maven(&args);
         let payload = MavenRequest {
             executable: plan.wrapper.clone(),
             directory: plan.project.directory.clone(),
@@ -1045,6 +1214,8 @@ impl Jobs {
             data_directory: self.store.home.clone(),
             job_id: id.into(),
             event_token,
+            kind: request.kind.clone(),
+            budget: budget.clone(),
         };
         let payload_path = directory.join("request.json");
         fs::write(
@@ -1082,6 +1253,7 @@ impl Jobs {
             self.update(&mut state, id, |entry| {
                 entry.record.state = "waiting_resources".into();
                 entry.record.timings.soma_queue_ms = prepared.map(ms);
+                entry.record.resource_budget = Some(budget);
                 entry.adapter_started = Some(Instant::now());
                 entry.runner = Some(runner.clone());
             });
@@ -1090,7 +1262,22 @@ impl Jobs {
             return Err("Trabajo cancelado antes de iniciar Maven".into());
         }
         let clock = Instant::now();
-        let result = runner.execute_finite(command, &plan.environment, cancel);
+        struct ActiveTestGuard(Option<Arc<AtomicUsize>>);
+        impl Drop for ActiveTestGuard {
+            fn drop(&mut self) {
+                if let Some(counter) = &self.0 {
+                    counter.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let test_counter = if request.kind == "test" {
+            self.active_test_jobs.fetch_add(1, Ordering::SeqCst);
+            Some(self.active_test_jobs.clone())
+        } else {
+            None
+        };
+        let _active_test_guard = ActiveTestGuard(test_counter.clone());
+        let result = runner.execute_finite(command, &plan.environment, cancel, test_counter);
         {
             let mut state = self.state.lock().unwrap();
             self.update(&mut state, id, |entry| {
@@ -1102,7 +1289,7 @@ impl Jobs {
                 entry.record.timings.maven_ms = entry.maven_started.map(ms);
             });
         }
-        let code = result?;
+        let outcome = result?;
         let clock = Instant::now();
         let mut evidence = reports::collect(&plan.modules, id, request.kind == "test");
         // Environment values are never serialized; mask known credentials in bounded failure details.
@@ -1135,7 +1322,7 @@ impl Jobs {
                 entry.record.timings.final_verification = verified.ok().map(|p| p.observed);
             });
         }
-        Ok((code, evidence, changed))
+        Ok((outcome, evidence, changed, quiet_maven))
     }
     pub fn started(&self, id: &str, token: &str, args: Vec<String>) -> Value {
         if args.len() > 300 || args.iter().map(String::len).sum::<usize>() > 56 * 1024 {
@@ -1424,5 +1611,256 @@ pub fn maven_child() -> i32 {
             eprintln!("No se pudo iniciar el Maven Wrapper del checkout");
             126
         }
+    }
+}
+
+fn parse_explicit_threads(args: &[String], logical_cores: u32) -> Option<u32> {
+    let mut i = 0;
+    let mut last = None;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-T" | "--threads") {
+            if let Some(next) = args.get(i + 1) {
+                if let Some(n) = crate::resources::parse_maven_count(next, logical_cores) {
+                    last = Some(n);
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--threads=") {
+            if let Some(n) = crate::resources::parse_maven_count(val, logical_cores) {
+                last = Some(n);
+            }
+        } else if let Some(val) = arg.strip_prefix("-T").filter(|v| !v.is_empty()) {
+            if let Some(n) = crate::resources::parse_maven_count(val, logical_cores) {
+                last = Some(n);
+            }
+        }
+        i += 1;
+    }
+    last
+}
+
+fn parse_explicit_forks(args: &[String], logical_cores: u32) -> Option<u32> {
+    let mut i = 0;
+    let mut last = None;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg
+            .strip_prefix("-DforkCount=")
+            .or_else(|| arg.strip_prefix("--define=forkCount="))
+        {
+            if let Some(n) = crate::resources::parse_maven_count(val, logical_cores) {
+                last = Some(n);
+            }
+        } else if matches!(arg, "-D" | "--define") {
+            if let Some(val) = args.get(i + 1).and_then(|next| next.strip_prefix("forkCount=")) {
+                if let Some(n) = crate::resources::parse_maven_count(val, logical_cores) {
+                    last = Some(n);
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    last
+}
+
+fn has_threads_arg(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "-T"
+            || arg == "--threads"
+            || arg.starts_with("--threads=")
+            || (arg.starts_with("-T") && arg.len() > 2)
+    })
+}
+
+fn has_reuse_forks_arg(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg.starts_with("-DreuseForks=") || arg.starts_with("--define=reuseForks=") {
+            return true;
+        }
+        if matches!(arg, "-D" | "--define")
+            && args
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with("reuseForks="))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_fork_count_arg(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg.starts_with("-DforkCount=") || arg.starts_with("--define=forkCount=") {
+            return true;
+        }
+        if matches!(arg, "-D" | "--define")
+            && args
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with("forkCount="))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn strip_serial_overrides(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg.starts_with("-DforkCount=")
+            || arg.starts_with("--define=forkCount=")
+            || arg.starts_with("--threads=")
+            || (arg.starts_with("-T") && arg.len() > 2)
+        {
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-T" | "--threads") {
+            i += 2;
+            continue;
+        }
+        if matches!(arg, "-D" | "--define")
+            && args
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with("forkCount="))
+        {
+            i += 2;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn is_quiet_maven(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| matches!(arg.as_str(), "-q" | "--quiet" | "-v" | "--version" | "-h" | "--help"))
+}
+
+pub(crate) fn apply_budget_args(
+    args: &[String],
+    kind: &str,
+    budget: &crate::resources::ResourceBudget,
+) -> Vec<String> {
+    let mut out = if kind == "test" && budget.serial {
+        strip_serial_overrides(args)
+    } else {
+        args.to_vec()
+    };
+    if kind == "build" {
+        if !has_threads_arg(&out) {
+            if let Some(threads) = &budget.build_threads {
+                out.push("-T".into());
+                out.push(threads.clone());
+            }
+        }
+    } else if budget.serial {
+        out.push("-DforkCount=1".into());
+        if !has_reuse_forks_arg(&out) {
+            out.push("-DreuseForks=true".into());
+        }
+    } else {
+        if !has_threads_arg(&out) && budget.threads > 1 {
+            out.push("-T".into());
+            out.push(budget.threads.to_string());
+        }
+        if !has_fork_count_arg(&out) {
+            out.push(format!("-DforkCount={}", budget.forks));
+        }
+        if !has_reuse_forks_arg(&out) {
+            out.push("-DreuseForks=true".into());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod budget_arg_tests {
+    use super::*;
+    use crate::resources::ResourceBudget;
+
+    fn sample_budget(threads: u32, forks: u32, serial: bool, build_threads: Option<&str>) -> ResourceBudget {
+        ResourceBudget {
+            slots: threads * forks,
+            threads,
+            forks,
+            effective_threads: threads,
+            effective_forks: forks,
+            effective_slots: threads * forks,
+            build_threads: build_threads.map(str::to_owned),
+            serial,
+            parallel_safe: !serial,
+            max_forks: None,
+            free_ram_mb: 10240,
+            active_reserved_ram_mb: 0,
+            reserve_ram_mb: 3584,
+            ram_per_fork_mb: 1536,
+            ram_per_fork_source: "default".into(),
+            free_cores: 12,
+            priority: "below_normal".into(),
+        }
+    }
+
+    #[test]
+    fn injects_threads_and_fork_count_for_tests_without_overriding_explicit_values() {
+        let single = sample_budget(1, 4, false, None);
+        let injected = apply_budget_args(&["test".into()], "test", &single);
+        assert_eq!(injected, vec!["test", "-DforkCount=4", "-DreuseForks=true"]);
+
+        let multi = sample_budget(3, 3, false, None);
+        let injected_multi = apply_budget_args(&["verify".into()], "test", &multi);
+        assert_eq!(
+            injected_multi,
+            vec!["verify", "-T", "3", "-DforkCount=3", "-DreuseForks=true"]
+        );
+
+        let preserved = apply_budget_args(
+            &[
+                "-T2".into(),
+                "-DforkCount=2".into(),
+                "-DreuseForks=false".into(),
+                "test".into(),
+            ],
+            "test",
+            &multi,
+        );
+        assert_eq!(
+            preserved,
+            vec!["-T2", "-DforkCount=2", "-DreuseForks=false", "test"]
+        );
+    }
+
+    #[test]
+    fn serial_overrides_existing_fork_count_and_threads() {
+        let budget = sample_budget(1, 1, true, None);
+        let result = apply_budget_args(
+            &["-T".into(), "3".into(), "-DforkCount=4".into(), "verify".into()],
+            "test",
+            &budget,
+        );
+        assert_eq!(result, vec!["verify", "-DforkCount=1", "-DreuseForks=true"]);
+    }
+
+    #[test]
+    fn build_adds_threads_when_absent_and_preserves_explicit_threads() {
+        let budget = sample_budget(12, 1, false, Some("1C"));
+        let injected = apply_budget_args(&["compile".into()], "build", &budget);
+        assert_eq!(injected, vec!["compile", "-T", "1C"]);
+
+        let preserved = apply_budget_args(&["-T2".into(), "compile".into()], "build", &budget);
+        assert_eq!(preserved, vec!["-T2", "compile"]);
     }
 }

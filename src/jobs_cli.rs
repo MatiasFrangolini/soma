@@ -15,10 +15,11 @@ pub fn validate(args: &[String]) -> Result<(), String> {
     let options = &args[..split];
     let operation = options.first().map(String::as_str).unwrap_or("list");
     let (values, switches): (&[&str], &[&str]) = match operation {
-        "submit" => (&["--path", "--config", "--kind", "--timeout", "--data-dir"], &["--wait", "--summary"]),
+        "submit" => (&["--path", "--config", "--kind", "--timeout", "--data-dir"], &["--wait", "--summary", "--serial"]),
         "status" | "wait" => (&["--job", "--timeout", "--data-dir"], &["--summary"]),
         "logs" => (&["--job", "--tail", "--after", "--contains", "--data-dir"], &[]),
         "release" => (&["--job", "--participant", "--data-dir"], &[]),
+        "cancel" => (&["--job", "--data-dir"], &["--force"]),
         "configs" => (&["--path", "--data-dir"], &[]),
         "list" => (&["--path", "--state", "--limit", "--data-dir"], &["--summary", "--history"]),
         "doctor" => (&["--path", "--config", "--require", "--data-dir"], &[]),
@@ -52,7 +53,7 @@ pub fn validate(args: &[String]) -> Result<(), String> {
     let required: &[&str] = match operation {
         "submit" | "configs" | "doctor" => &["--path"],
         "config-clone" => &["--path", "--from", "--to"],
-        "status" | "wait" | "logs" => &["--job"],
+        "status" | "wait" | "logs" | "cancel" => &["--job"],
         "release" => &["--job", "--participant"],
         _ => &[],
     };
@@ -77,6 +78,19 @@ mod argument_tests {
         let args = ["submit", "--path", "checkout", "--", "--help"]
             .into_iter().map(str::to_owned).collect::<Vec<_>>();
         assert!(validate(&args).is_ok());
+    }
+
+    #[test]
+    fn validates_cancel_and_serial_options() {
+        let cancel = ["cancel", "--job", "job-1"]
+            .into_iter().map(str::to_owned).collect::<Vec<_>>();
+        assert!(validate(&cancel).is_ok());
+        let cancel_force = ["cancel", "--job", "job-1", "--force"]
+            .into_iter().map(str::to_owned).collect::<Vec<_>>();
+        assert!(validate(&cancel_force).is_ok());
+        let submit_serial = ["submit", "--path", "checkout", "--serial", "--", "test"]
+            .into_iter().map(str::to_owned).collect::<Vec<_>>();
+        assert!(validate(&submit_serial).is_ok());
     }
 }
 fn call(store: &Store, request: &Value, open: bool) -> Result<Value, ipc::RequestError> {
@@ -155,7 +169,8 @@ fn execute(store: &Store, args: &[String]) -> Value {
             if let Some(error) = crate::jobs::split_property(maven_args) { return error; }
             let request = json!({"command":"job_submit","request":{
                 "directory":directory,"config":flag(options,"--config").unwrap_or_else(||"tests".into()),
-                "kind":flag(options,"--kind").unwrap_or_else(||"test".into()),"args":maven_args}});
+                "kind":flag(options,"--kind").unwrap_or_else(||"test".into()),
+                "serial":options.iter().any(|a| a == "--serial"),"args":maven_args}});
             let submitted = match call(store, &request, true) { Ok(value)=>value, Err(e)=>return e.response() };
             if submitted["ok"] != true { return submitted; }
             let Some(requested) = submitted["job_id"].as_str() else { return crate::error("Falta identidad de trabajo"); };
@@ -198,6 +213,10 @@ fn execute(store: &Store, args: &[String]) -> Value {
             let Some(participant) = flag(options,"--participant") else { return crate::error("Falta --participant; cancelar requiere tu propia participación"); };
             call(store,&json!({"command":"job_release","job":id,"participant":participant}),false).unwrap_or_else(|e|e.response())
         }
+        "cancel" if !id.is_empty() => {
+            let force = options.iter().any(|arg| arg == "--force");
+            call(store,&json!({"command":"job_cancel","job":id,"force":force}),false).unwrap_or_else(|e|e.response())
+        }
         "configs" => {
             let Some(path) = flag(options,"--path") else { return crate::error("Falta --path"); };
             let result = store.project_at(std::path::Path::new(&path)).and_then(|id|store.load().map(|s|(id,s)));
@@ -205,7 +224,9 @@ fn execute(store: &Store, args: &[String]) -> Value {
                 Ok((id, settings)) => {
                     let project = settings.projects.iter().find(|p|p.id == id).unwrap();
                     json!({"ok":true,"project":id,"configs":project.test_configs.iter().map(|c|
-                        json!({"id":c.id,"name":c.name,"jdk":c.jdk,"env_file":c.env_file,"override_names":c.env.keys().collect::<Vec<_>>()})
+                        json!({"id":c.id,"name":c.name,"jdk":c.jdk,"env_file":c.env_file,
+                            "parallel_safe":c.parallel_safe,"max_forks":c.max_forks,
+                            "override_names":c.env.keys().collect::<Vec<_>>()})
                         ).collect::<Vec<_>>()})
                 }
                 Err(error) => crate::error(error),
@@ -218,7 +239,7 @@ fn execute(store: &Store, args: &[String]) -> Value {
             &flag(options,"--to").unwrap(),flag(options,"--env-file").as_deref(),
             flag(options,"--to-data-dir").as_deref().map(std::path::Path::new)).unwrap_or_else(crate::error),
         "list" => list(store, options),
-        _ => crate::error("Usá jobs submit/configs/list/status/wait/logs/release; status/wait/logs/release requieren --job ID"),
+        _ => crate::error("Usá jobs submit/configs/list/status/wait/logs/release/cancel; status/wait/logs/release/cancel requieren --job ID"),
     }
 }
 

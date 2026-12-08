@@ -1,8 +1,17 @@
 use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
     System::{JobObjects::*, ProcessStatus::*, Threading::*},
 };
+
+pub const DEFAULT_RAM_RESERVE_MB: u64 = 3584; // 3.5 GiB
+pub const DEFAULT_RAM_PER_FORK_MB: u64 = 1536; // 1.5 GiB conservative fallback
+pub const MIN_RAM_PER_FORK_MB: u64 = 512;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct TreeUsage {
@@ -12,6 +21,336 @@ pub struct TreeUsage {
     pub peak_commit_bytes: Option<u64>,
     pub sampled_peak_private_working_set_bytes: Option<u64>,
     pub working_set_samples: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_peak_docker_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub docker_samples: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub docker_shared: bool,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostResources {
+    pub total_ram_mb: u64,
+    pub free_ram_mb: u64,
+    pub logical_cores: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResourceBudget {
+    pub slots: u32,
+    pub threads: u32,
+    pub forks: u32,
+    pub effective_threads: u32,
+    pub effective_forks: u32,
+    pub effective_slots: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_threads: Option<String>,
+    pub serial: bool,
+    pub parallel_safe: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_forks: Option<u32>,
+    pub free_ram_mb: u64,
+    #[serde(default)]
+    pub active_reserved_ram_mb: u64,
+    pub reserve_ram_mb: u64,
+    pub ram_per_fork_mb: u64,
+    pub ram_per_fork_source: String,
+    pub free_cores: u32,
+    pub priority: String,
+}
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct MemoryStatusEx {
+    dwLength: u32,
+    dwMemoryLoad: u32,
+    ullTotalPhys: u64,
+    ullAvailPhys: u64,
+    ullTotalPageFile: u64,
+    ullAvailPageFile: u64,
+    ullTotalVirtual: u64,
+    ullAvailVirtual: u64,
+    ullAvailExtendedVirtual: u64,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
+}
+
+pub fn host_resources() -> HostResources {
+    let logical_cores = std::thread::available_parallelism()
+        .map(|n| n.get().min(u32::MAX as usize) as u32)
+        .unwrap_or(1)
+        .max(1);
+    let mut status = MemoryStatusEx {
+        dwLength: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) != 0 };
+    let (total_ram_mb, free_ram_mb) = if ok {
+        (status.ullTotalPhys / (1024 * 1024), status.ullAvailPhys / (1024 * 1024))
+    } else {
+        (0, 0)
+    };
+    HostResources {
+        total_ram_mb,
+        free_ram_mb,
+        logical_cores,
+    }
+}
+
+pub struct BudgetInput {
+    pub kind: String,
+    pub host: HostResources,
+    pub active_cores: u32,
+    pub active_reserved_ram_mb: u64,
+    pub reserve_ram_mb: u64,
+    pub historical_ram_per_fork_mb: Option<u64>,
+    pub parallel_safe: Option<bool>,
+    pub max_forks: Option<u32>,
+    pub module_count: u32,
+    pub explicit_threads: Option<u32>,
+    pub explicit_forks: Option<u32>,
+    pub serial: bool,
+}
+
+pub fn parse_maven_count(raw: &str, logical_cores: u32) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(prefix) = trimmed.strip_suffix('C').or_else(|| trimmed.strip_suffix('c')) {
+        let factor: f64 = prefix.trim().parse().ok()?;
+        if !factor.is_finite() || factor <= 0.0 {
+            return None;
+        }
+        return Some(((factor * logical_cores.max(1) as f64).floor() as u32).max(1));
+    }
+    let count: u32 = trimmed.parse().ok()?;
+    (count >= 1).then_some(count)
+}
+
+pub fn calculate_budget(input: &BudgetInput) -> ResourceBudget {
+    let free_cores = input.host.logical_cores.saturating_sub(input.active_cores).max(1);
+    let effective_reserve = if input.host.total_ram_mb > 0 && input.host.total_ram_mb < 8192 {
+        input.reserve_ram_mb.min(input.host.total_ram_mb / 4)
+    } else {
+        input.reserve_ram_mb
+    };
+    let (ram_per_fork_mb, source) = match input.historical_ram_per_fork_mb {
+        Some(mb) if mb > 0 => (mb.max(MIN_RAM_PER_FORK_MB), "history".to_owned()),
+        _ => (DEFAULT_RAM_PER_FORK_MB, "default".to_owned()),
+    };
+    let effective_parallel_safe = match input.parallel_safe {
+        Some(value) => value,
+        None => input.max_forks.is_some_and(|max| max > 1),
+    };
+    let effective_free_ram_mb = input
+        .host
+        .free_ram_mb
+        .saturating_sub(input.active_reserved_ram_mb);
+    let usable_ram_mb = effective_free_ram_mb.saturating_sub(effective_reserve);
+    let ram_slots = (usable_ram_mb / ram_per_fork_mb).min(u32::MAX as u64) as u32;
+    let raw_slots = free_cores.min(ram_slots).max(1);
+
+    let (slots, threads, forks, effective_threads, effective_forks, build_threads) =
+        if input.kind == "build" {
+            let build_t = if input.serial {
+                Some("1".into())
+            } else if input.active_cores == 0 {
+                Some("1C".into())
+            } else {
+                Some(free_cores.to_string())
+            };
+            let eff_t = input
+                .explicit_threads
+                .unwrap_or_else(|| if input.serial { 1 } else { free_cores })
+                .max(1);
+            (eff_t, eff_t, 1, eff_t, 1, build_t)
+        } else if input.serial || !effective_parallel_safe {
+            let eff_t = if input.serial {
+                1
+            } else {
+                input.explicit_threads.unwrap_or(1).max(1)
+            };
+            let eff_f = if input.serial {
+                1
+            } else {
+                input.explicit_forks.unwrap_or(1).max(1)
+            };
+            (1, 1, 1, eff_t, eff_f, None)
+        } else {
+            let max_t = if input.module_count <= 1 {
+                1
+            } else {
+                3u32.min(input.module_count)
+            };
+            let (t, mut f) = match (input.explicit_threads, input.explicit_forks) {
+                (Some(et), Some(ef)) => (et.max(1), ef.max(1)),
+                (Some(et), None) => {
+                    let et = et.max(1);
+                    let f = (raw_slots / et).max(1);
+                    (et, f)
+                }
+                (None, Some(ef)) => {
+                    let ef = ef.max(1);
+                    let t = (raw_slots / ef).max(1).min(max_t);
+                    (t, ef)
+                }
+                (None, None) => {
+                    let t = max_t.min(raw_slots).max(1);
+                    let f = (raw_slots / t).max(1);
+                    (t, f)
+                }
+            };
+            if input.explicit_forks.is_none() {
+                if let Some(cap) = input.max_forks {
+                    f = f.min(cap.max(1));
+                }
+            }
+            (raw_slots, t, f, t, f, None)
+        };
+    let effective_slots = effective_threads.saturating_mul(effective_forks).max(1);
+    ResourceBudget {
+        slots,
+        threads,
+        forks,
+        effective_threads,
+        effective_forks,
+        effective_slots,
+        build_threads,
+        serial: input.serial,
+        parallel_safe: effective_parallel_safe,
+        max_forks: input.max_forks,
+        free_ram_mb: input.host.free_ram_mb,
+        active_reserved_ram_mb: input.active_reserved_ram_mb,
+        reserve_ram_mb: effective_reserve,
+        ram_per_fork_mb,
+        ram_per_fork_source: source,
+        free_cores,
+        priority: "below_normal".into(),
+    }
+}
+
+pub fn estimate_ram_per_fork_mb(samples: &[(u64, u32)]) -> Option<u64> {
+    let mut per_fork: Vec<u64> = samples
+        .iter()
+        .filter(|(bytes, _)| *bytes > 0)
+        .map(|(bytes, forks)| {
+            let forks = (*forks).max(1) as u64;
+            let mb = (*bytes).div_ceil(1024 * 1024);
+            mb.div_ceil(forks).max(MIN_RAM_PER_FORK_MB)
+        })
+        .collect();
+    if per_fork.is_empty() {
+        return None;
+    }
+    per_fork.sort_unstable();
+    // 75th percentile of recent runs gives a realistic conservative estimate without letting a single outlier dominate forever.
+    let index = ((per_fork.len() * 3).saturating_sub(1)) / 4;
+    Some(per_fork[index.min(per_fork.len() - 1)])
+}
+
+pub fn parse_docker_mem_bytes(usage: &str) -> Option<u64> {
+    let left = usage.split('/').next()?.trim();
+    if left.is_empty() {
+        return None;
+    }
+    let split = left
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(left.len());
+    let number: f64 = left[..split].trim().parse().ok()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    let unit = left[split..].trim();
+    let multiplier: f64 = match unit {
+        "" | "B" | "b" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "kB" | "KB" => 1000.0,
+        "MB" => 1000.0 * 1000.0,
+        "GB" => 1000.0 * 1000.0 * 1000.0,
+        "TB" => 1000.0 * 1000.0 * 1000.0 * 1000.0,
+        _ => return None,
+    };
+    Some((number * multiplier).round() as u64)
+}
+
+fn run_docker_bounded(args: &[&str], env: &BTreeMap<String, String>, timeout: Duration) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let mut child = Command::new("docker.exe")
+        .args(args)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000)
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let output = child.wait_with_output().ok()?;
+                return String::from_utf8(output.stdout).ok();
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+pub fn sample_testcontainers_memory(env: &BTreeMap<String, String>) -> Option<u64> {
+    let ids_raw = run_docker_bounded(
+        &["ps", "-q", "--filter", "label=org.testcontainers=true"],
+        env,
+        Duration::from_secs(2),
+    )?;
+    let ids: Vec<&str> = ids_raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Some(0);
+    }
+    let mut args = vec!["stats", "--no-stream", "--format", "{{.MemUsage}}"];
+    args.extend(ids);
+    let stats_raw = run_docker_bounded(&args, env, Duration::from_secs(3))?;
+    let mut total = 0u64;
+    for line in stats_raw.lines() {
+        if let Some(bytes) = parse_docker_mem_bytes(line) {
+            total = total.saturating_add(bytes);
+        }
+    }
+    Some(total)
 }
 
 fn query<T>(job: HANDLE, class: JOBOBJECTINFOCLASS, out: &mut T) -> bool {
@@ -85,5 +424,205 @@ impl TreeUsage {
         if query(job, JobObjectExtendedLimitInformation, &mut limits) {
             self.peak_commit_bytes = Some(limits.PeakJobMemoryUsed as u64);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_docker_memory_units() {
+        assert_eq!(parse_docker_mem_bytes("245.5MiB / 7.77GiB"), Some((245.5 * 1024.0 * 1024.0) as u64));
+        assert_eq!(parse_docker_mem_bytes("1.5GiB / 16GiB"), Some((1.5 * 1024.0 * 1024.0 * 1024.0) as u64));
+        assert_eq!(parse_docker_mem_bytes("512KiB / 16GiB"), Some(512 * 1024));
+        assert_eq!(parse_docker_mem_bytes("0B / 0B"), Some(0));
+        assert_eq!(parse_docker_mem_bytes("invalid"), None);
+    }
+
+    #[test]
+    fn calculates_forks_from_free_ram_and_cores() {
+        let host = HostResources {
+            total_ram_mb: 16384,
+            free_ram_mb: 10240,
+            logical_cores: 12,
+        };
+        // Single-module: (10240 - 3584) / 1536 = 4 slots -> T=1, forks=4
+        let budget = calculate_budget(&BudgetInput {
+            kind: "test".into(),
+            host: host.clone(),
+            active_cores: 0,
+            active_reserved_ram_mb: 0,
+            reserve_ram_mb: DEFAULT_RAM_RESERVE_MB,
+            historical_ram_per_fork_mb: None,
+            parallel_safe: Some(true),
+            max_forks: None,
+            module_count: 1,
+            explicit_threads: None,
+            explicit_forks: None,
+            serial: false,
+        });
+        assert_eq!(budget.slots, 4);
+        assert_eq!(budget.threads, 1);
+        assert_eq!(budget.forks, 4);
+        assert_eq!(budget.effective_slots, 4);
+        assert_eq!(budget.ram_per_fork_source, "default");
+        assert_eq!(budget.priority, "below_normal");
+        assert_eq!(budget.build_threads, None);
+
+        // Multi-module with 9 slots -> T=3, forks=3 (T * forks = 9 <= S)
+        let multi = calculate_budget(&BudgetInput {
+            kind: "test".into(),
+            host: HostResources {
+                total_ram_mb: 32768,
+                free_ram_mb: 20000,
+                logical_cores: 12,
+            },
+            active_cores: 0,
+            active_reserved_ram_mb: 0,
+            reserve_ram_mb: DEFAULT_RAM_RESERVE_MB,
+            historical_ram_per_fork_mb: Some(1800),
+            parallel_safe: Some(true),
+            max_forks: None,
+            module_count: 6,
+            explicit_threads: None,
+            explicit_forks: None,
+            serial: false,
+        });
+        assert_eq!(multi.slots, 9);
+        assert_eq!(multi.threads, 3);
+        assert_eq!(multi.forks, 3);
+        assert_eq!(multi.effective_slots, 9);
+
+        // Explicit -T 2 discounts from S=6 -> forks=3, effective_slots=6
+        let explicit_t = calculate_budget(&BudgetInput {
+            kind: "test".into(),
+            host: HostResources {
+                total_ram_mb: 32768,
+                free_ram_mb: 16000,
+                logical_cores: 12,
+            },
+            active_cores: 0,
+            active_reserved_ram_mb: 0,
+            reserve_ram_mb: DEFAULT_RAM_RESERVE_MB,
+            historical_ram_per_fork_mb: Some(2000),
+            parallel_safe: Some(true),
+            max_forks: None,
+            module_count: 6,
+            explicit_threads: Some(2),
+            explicit_forks: None,
+            serial: false,
+        });
+        assert_eq!(explicit_t.slots, 6);
+        assert_eq!(explicit_t.effective_threads, 2);
+        assert_eq!(explicit_t.effective_forks, 3);
+        assert_eq!(explicit_t.effective_slots, 6);
+
+        // Concurrent job active_reserved_ram_mb reduces available RAM for second job
+        let concurrent = calculate_budget(&BudgetInput {
+            kind: "test".into(),
+            host: host.clone(),
+            active_cores: 2,
+            active_reserved_ram_mb: 4096,
+            reserve_ram_mb: DEFAULT_RAM_RESERVE_MB,
+            historical_ram_per_fork_mb: Some(1536),
+            parallel_safe: Some(true),
+            max_forks: None,
+            module_count: 1,
+            explicit_threads: None,
+            explicit_forks: None,
+            serial: false,
+        });
+        // (10240 - 4096 - 3584) / 1536 = 2560 / 1536 = 1
+        assert_eq!(concurrent.forks, 1);
+
+        // Heavy project (5.6 GB per fork) -> clamped to 1 fork
+        let heavy = calculate_budget(&BudgetInput {
+            kind: "test".into(),
+            host: host.clone(),
+            active_cores: 0,
+            active_reserved_ram_mb: 0,
+            reserve_ram_mb: DEFAULT_RAM_RESERVE_MB,
+            historical_ram_per_fork_mb: Some(5734),
+            parallel_safe: Some(true),
+            max_forks: None,
+            module_count: 5,
+            explicit_threads: None,
+            explicit_forks: None,
+            serial: false,
+        });
+        assert_eq!(heavy.forks, 1);
+        assert_eq!(heavy.threads, 1);
+        assert_eq!(heavy.ram_per_fork_source, "history");
+
+        // Serial override forces 1 fork and 1 thread even when parallel_safe is true
+        let serial = calculate_budget(&BudgetInput {
+            kind: "test".into(),
+            host: host.clone(),
+            active_cores: 0,
+            active_reserved_ram_mb: 0,
+            reserve_ram_mb: DEFAULT_RAM_RESERVE_MB,
+            historical_ram_per_fork_mb: Some(1024),
+            parallel_safe: Some(true),
+            max_forks: Some(8),
+            module_count: 5,
+            explicit_threads: Some(3),
+            explicit_forks: Some(4),
+            serial: true,
+        });
+        assert_eq!(serial.forks, 1);
+        assert_eq!(serial.threads, 1);
+        assert_eq!(serial.effective_slots, 1);
+
+        // Unvalidated project (parallel_safe: None, max_forks: None) defaults to 1 fork
+        let unvalidated = calculate_budget(&BudgetInput {
+            kind: "test".into(),
+            host: host.clone(),
+            active_cores: 0,
+            active_reserved_ram_mb: 0,
+            reserve_ram_mb: DEFAULT_RAM_RESERVE_MB,
+            historical_ram_per_fork_mb: Some(1024),
+            parallel_safe: None,
+            max_forks: None,
+            module_count: 4,
+            explicit_threads: None,
+            explicit_forks: None,
+            serial: false,
+        });
+        assert_eq!(unvalidated.forks, 1);
+        assert!(!unvalidated.parallel_safe);
+
+        // Build kind uses -T 1C without fork limits
+        let build = calculate_budget(&BudgetInput {
+            kind: "build".into(),
+            host,
+            active_cores: 0,
+            active_reserved_ram_mb: 0,
+            reserve_ram_mb: DEFAULT_RAM_RESERVE_MB,
+            historical_ram_per_fork_mb: Some(5734),
+            parallel_safe: Some(false),
+            max_forks: Some(1),
+            module_count: 4,
+            explicit_threads: None,
+            explicit_forks: None,
+            serial: false,
+        });
+        assert_eq!(build.build_threads.as_deref(), Some("1C"));
+    }
+
+    #[test]
+    fn parses_maven_thread_and_fork_counts() {
+        assert_eq!(parse_maven_count("3", 12), Some(3));
+        assert_eq!(parse_maven_count("1C", 12), Some(12));
+        assert_eq!(parse_maven_count("0.5C", 12), Some(6));
+        assert_eq!(parse_maven_count("0", 12), None);
+    }
+
+    #[test]
+    fn estimates_ram_per_fork_from_history() {
+        let gib = 1024 * 1024 * 1024;
+        // 4 runs: 1G/1, 2G/1, 4G/2 (=2G), 6G/2 (=3G) -> sorted [1024, 2048, 2048, 3072], p75 = index 2 = 2048
+        let mb = estimate_ram_per_fork_mb(&[(gib, 1), (2 * gib, 1), (4 * gib, 2), (6 * gib, 2)]);
+        assert_eq!(mb, Some(2048));
     }
 }

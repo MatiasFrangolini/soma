@@ -214,9 +214,20 @@ pub fn calculate_budget(input: &BudgetInput) -> ResourceBudget {
                     (t, ef)
                 }
                 (None, None) => {
-                    let t = max_t.min(raw_slots).max(1);
-                    let f = (raw_slots / t).max(1);
-                    (t, f)
+                    let fork_cap = input.max_forks.map(|cap| cap.max(1)).unwrap_or(u32::MAX);
+                    let mut best = (1u32, raw_slots.min(fork_cap).max(1));
+                    for t in 1..=max_t.min(raw_slots) {
+                        let f = (raw_slots / t).min(fork_cap).max(1);
+                        if t > 1 && f < 2 {
+                            continue;
+                        }
+                        let used = t.saturating_mul(f);
+                        let best_used = best.0.saturating_mul(best.1);
+                        if used > best_used || (used == best_used && t > best.0 && f >= t) {
+                            best = (t, f);
+                        }
+                    }
+                    best
                 }
             };
             if input.explicit_forks.is_none() {
@@ -493,6 +504,26 @@ mod tests {
         assert_eq!(multi.threads, 3);
         assert_eq!(multi.forks, 3);
         assert_eq!(multi.effective_slots, 9);
+
+        // Multi-module with 4 slots picks T=2, forks=2 (uses all 4 slots, never 3x1)
+        let four_multi = calculate_budget(&BudgetInput {
+            kind: "test".into(),
+            host: host.clone(),
+            active_cores: 0,
+            active_reserved_ram_mb: 0,
+            reserve_ram_mb: DEFAULT_RAM_RESERVE_MB,
+            historical_ram_per_fork_mb: None,
+            parallel_safe: Some(true),
+            max_forks: None,
+            module_count: 24,
+            explicit_threads: None,
+            explicit_forks: None,
+            serial: false,
+        });
+        assert_eq!(four_multi.slots, 4);
+        assert_eq!(four_multi.threads, 2);
+        assert_eq!(four_multi.forks, 2);
+        assert_eq!(four_multi.effective_slots, 4);
 
         // Explicit -T 2 discounts from S=6 -> forks=3, effective_slots=6
         let explicit_t = calculate_budget(&BudgetInput {

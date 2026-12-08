@@ -1183,7 +1183,7 @@ impl Jobs {
                 historical_ram_per_fork_mb,
                 parallel_safe: plan.parallel_safe,
                 max_forks: plan.max_forks,
-                module_count: plan.modules.len().min(u32::MAX as usize) as u32,
+                module_count: parse_selected_module_count(&plan.args, plan.modules.len()),
                 explicit_threads,
                 explicit_forks,
                 serial: plan.serial,
@@ -1614,6 +1614,34 @@ pub fn maven_child() -> i32 {
     }
 }
 
+fn parse_selected_module_count(args: &[String], reactor_modules: usize) -> u32 {
+    let mut selected = None::<u32>;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let value = if matches!(arg, "-pl" | "--projects") {
+            i += 1;
+            args.get(i).map(String::as_str)
+        } else {
+            arg.strip_prefix("--projects=")
+                .or_else(|| arg.strip_prefix("-pl="))
+        };
+        if let Some(list) = value {
+            let count = list
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty() && !item.starts_with('!'))
+                .count() as u32;
+            if count > 0 {
+                selected = Some(count);
+            }
+        }
+        i += 1;
+    }
+    let reactor = reactor_modules.min(u32::MAX as usize) as u32;
+    selected.map(|n| n.min(reactor.max(1))).unwrap_or(reactor)
+}
+
 fn parse_explicit_threads(args: &[String], logical_cores: u32) -> Option<u32> {
     let mut i = 0;
     let mut last = None;
@@ -1862,5 +1890,23 @@ mod budget_arg_tests {
 
         let preserved = apply_budget_args(&["-T2".into(), "compile".into()], "build", &budget);
         assert_eq!(preserved, vec!["-T2", "compile"]);
+    }
+
+    #[test]
+    fn selected_module_count_uses_pl_targets_when_present() {
+        let single = ["-pl", "application", "-am", "test"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(parse_selected_module_count(&single, 24), 1);
+
+        let two = ["--projects=commons,application", "test"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(parse_selected_module_count(&two, 24), 2);
+
+        let full = ["verify"].into_iter().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(parse_selected_module_count(&full, 24), 24);
     }
 }

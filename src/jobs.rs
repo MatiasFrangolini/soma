@@ -416,9 +416,20 @@ fn plan(store: &Store, request: &Request, inventory: &crate::inventory::Inventor
         return Err("El checkout no contiene pom.xml".into());
     }
     let clock = Instant::now();
-    let environment = model::environment(&project, &config)?;
+    let mut environment = model::environment(&project, &config)?;
+    model::ensure_fast_maven_opts(&mut environment);
     observed.environment_ms = ms(clock);
-    let wrapper = if project.directory.join("mvnw.cmd").is_file() {
+    let wrapper = if settings.maven_daemon == Some(true) {
+        model::find_executable("mvnd", &environment)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                if project.directory.join("mvnw.cmd").is_file() {
+                    project.directory.join("mvnw.cmd").to_string_lossy().into()
+                } else {
+                    "mvn.cmd".into()
+                }
+            })
+    } else if project.directory.join("mvnw.cmd").is_file() {
         project.directory.join("mvnw.cmd").to_string_lossy().into()
     } else {
         "mvn.cmd".into()
@@ -1665,6 +1676,25 @@ fn has_threads_arg(args: &[String]) -> bool {
     })
 }
 
+fn has_reuse_forks_arg(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg.starts_with("-DreuseForks=") || arg.starts_with("--define=reuseForks=") {
+            return true;
+        }
+        if matches!(arg, "-D" | "--define")
+            && args
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with("reuseForks="))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn has_fork_count_arg(args: &[String]) -> bool {
     let mut i = 0;
     while i < args.len() {
@@ -1739,6 +1769,9 @@ pub(crate) fn apply_budget_args(
         }
     } else if budget.serial {
         out.push("-DforkCount=1".into());
+        if !has_reuse_forks_arg(&out) {
+            out.push("-DreuseForks=true".into());
+        }
     } else {
         if !has_threads_arg(&out) && budget.threads > 1 {
             out.push("-T".into());
@@ -1746,6 +1779,9 @@ pub(crate) fn apply_budget_args(
         }
         if !has_fork_count_arg(&out) {
             out.push(format!("-DforkCount={}", budget.forks));
+        }
+        if !has_reuse_forks_arg(&out) {
+            out.push("-DreuseForks=true".into());
         }
     }
     out
@@ -1782,21 +1818,40 @@ mod budget_arg_tests {
     fn injects_threads_and_fork_count_for_tests_without_overriding_explicit_values() {
         let single = sample_budget(1, 4, false, None);
         let injected = apply_budget_args(&["test".into()], "test", &single);
-        assert_eq!(injected, vec!["test", "-DforkCount=4"]);
+        assert_eq!(injected, vec!["test", "-DforkCount=4", "-DreuseForks=true"]);
 
         let multi = sample_budget(3, 3, false, None);
         let injected_multi = apply_budget_args(&["verify".into()], "test", &multi);
-        assert_eq!(injected_multi, vec!["verify", "-T", "3", "-DforkCount=3"]);
+        assert_eq!(
+            injected_multi,
+            vec!["verify", "-T", "3", "-DforkCount=3", "-DreuseForks=true"]
+        );
 
-        let preserved = apply_budget_args(&["-T2".into(), "-DforkCount=2".into(), "test".into()], "test", &multi);
-        assert_eq!(preserved, vec!["-T2", "-DforkCount=2", "test"]);
+        let preserved = apply_budget_args(
+            &[
+                "-T2".into(),
+                "-DforkCount=2".into(),
+                "-DreuseForks=false".into(),
+                "test".into(),
+            ],
+            "test",
+            &multi,
+        );
+        assert_eq!(
+            preserved,
+            vec!["-T2", "-DforkCount=2", "-DreuseForks=false", "test"]
+        );
     }
 
     #[test]
     fn serial_overrides_existing_fork_count_and_threads() {
         let budget = sample_budget(1, 1, true, None);
-        let result = apply_budget_args(&["-T".into(), "3".into(), "-DforkCount=4".into(), "verify".into()], "test", &budget);
-        assert_eq!(result, vec!["verify", "-DforkCount=1"]);
+        let result = apply_budget_args(
+            &["-T".into(), "3".into(), "-DforkCount=4".into(), "verify".into()],
+            "test",
+            &budget,
+        );
+        assert_eq!(result, vec!["verify", "-DforkCount=1", "-DreuseForks=true"]);
     }
 
     #[test]

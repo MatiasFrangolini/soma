@@ -50,13 +50,17 @@ pub struct Settings {
     pub job_concurrency: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_ram_reserve_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maven_daemon: Option<bool>,
 }
 fn default_job_concurrency() -> usize { 1 }
 fn is_default_job_concurrency(value: &usize) -> bool { *value == 1 }
+fn is_false(value: &bool) -> bool { !*value }
 impl Default for Settings {
     fn default() -> Self {
         Self { schema_version: 1, projects: vec![], maven_adapter: None,
-            job_adapter: None, job_concurrency: default_job_concurrency(), job_ram_reserve_mb: None }
+            job_adapter: None, job_concurrency: default_job_concurrency(), job_ram_reserve_mb: None,
+            maven_daemon: None }
     }
 }
 fn version() -> u32 {
@@ -153,16 +157,20 @@ impl JavaPreset {
             .map_err(|e| format!("Preset JVM integrado inválido: {e}"))
     }
     fn configure(&self, mut source: Config) -> Result<Config> {
-        let RunSpec::JavaJar { jvm_args, .. } = &mut source.run else {
+        let RunSpec::JavaJar { jvm_args, cds, .. } = &mut source.run else {
             return Err("El preset JVM requiere una configuración java_jar".into());
         };
         source.id = self.id.clone();
         source.name = self.name.clone();
+        *cds = true;
         jvm_args.retain(|arg| ![
             "-Xms", "-Xmx", "-XX:InitialHeapSize=", "-XX:MaxHeapSize=", "-XX:MinHeapSize=",
             "-XX:MinHeapFreeRatio=", "-XX:MaxHeapFreeRatio=", "-XX:G1PeriodicGCInterval=",
             "-XX:+UseG1GC", "-XX:-UseG1GC", "-XX:+UseSerialGC", "-XX:+UseParallelGC",
             "-XX:+UseZGC", "-XX:+UseShenandoahGC", "-XX:+UseEpsilonGC",
+            "-XX:+TieredCompilation", "-XX:-TieredCompilation", "-XX:TieredStopAtLevel=",
+            "-XX:ReservedCodeCacheSize=", "-XX:+UseStringDeduplication", "-XX:-UseStringDeduplication",
+            "-XX:SoftRefLRUPolicyMSPerMB=",
         ].iter().any(|prefix| arg.starts_with(prefix)));
         jvm_args.extend(self.jvm_args.clone());
         Ok(source)
@@ -184,6 +192,8 @@ pub enum RunSpec {
         artifact: String,
         #[serde(default)]
         snapshot: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        cds: bool,
         #[serde(default)]
         jvm_args: Vec<String>,
         #[serde(default)]
@@ -580,7 +590,7 @@ impl Store {
                     if !module.is_empty() {
                         args.extend(["-pl".into(), module.into(), "-am".into()]);
                     }
-                    args.push("package".into());
+                    args.extend(["-T".into(), "1C".into(), "-DskipTests".into(), "package".into()]);
                     Some(CommandSpec {
                         executable: if wrapper.is_file() {
                             wrapper.to_string_lossy().into()
@@ -606,6 +616,7 @@ impl Store {
                 run: RunSpec::JavaJar {
                     artifact: jar,
                     snapshot: false,
+                    cds: false,
                     jvm_args: vec![],
                     args: vec![],
                 },
@@ -929,4 +940,103 @@ pub(crate) fn fingerprint_observed(p: &Project, c: &Config, env: &BTreeMap<Strin
         break;
     }
     Err("invalidated: las entradas cambiaron durante la verificación".into())
+}
+
+pub const DEFAULT_MAVEN_OPTS: &str =
+    "-XX:+TieredCompilation -XX:TieredStopAtLevel=1 -Xms64m -Xmx512m";
+
+pub fn ensure_fast_maven_opts(env: &mut BTreeMap<String, String>) {
+    let already_set = env
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("MAVEN_OPTS") && !v.trim().is_empty());
+    if !already_set {
+        env.insert("MAVEN_OPTS".into(), DEFAULT_MAVEN_OPTS.into());
+    }
+}
+
+pub fn jdk_major_version(jdk_dir: &Path) -> Option<u32> {
+    let text = fs::read_to_string(jdk_dir.join("release")).ok()?;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("JAVA_VERSION=") else {
+            continue;
+        };
+        let value = rest.trim().trim_matches('"');
+        let major = value.split(['.', '-', '+', '_']).next()?;
+        return major.parse::<u32>().ok();
+    }
+    None
+}
+
+pub fn find_executable(name: &str, env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let path_value = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_str())?;
+    for dir in std::env::split_paths(path_value) {
+        for candidate in [
+            name.to_owned(),
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+        ] {
+            let full = dir.join(candidate);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod runtime_perf_tests {
+    use super::*;
+
+    #[test]
+    fn ensure_fast_maven_opts_preserves_existing_value() {
+        let mut env = BTreeMap::new();
+        ensure_fast_maven_opts(&mut env);
+        assert_eq!(env.get("MAVEN_OPTS").map(String::as_str), Some(DEFAULT_MAVEN_OPTS));
+
+        let mut custom = BTreeMap::from([("maven_opts".into(), "-Xmx2g".into())]);
+        ensure_fast_maven_opts(&mut custom);
+        assert_eq!(custom.get("maven_opts").map(String::as_str), Some("-Xmx2g"));
+        assert!(!custom.contains_key("MAVEN_OPTS"));
+    }
+
+    #[test]
+    fn optimized_preset_enables_cds_and_fast_startup_flags() {
+        let preset = JavaPreset::optimized().unwrap();
+        let base = Config {
+            id: "local".into(),
+            name: "Local".into(),
+            env_file: None,
+            env: BTreeMap::new(),
+            jdk: None,
+            profiles: vec![],
+            config_files: vec![],
+            build: None,
+            run: RunSpec::JavaJar {
+                artifact: "app.jar".into(),
+                snapshot: false,
+                cds: false,
+                jvm_args: vec!["-Xmx2g".into()],
+                args: vec![],
+            },
+            inputs: default_inputs(),
+            input_excludes: vec![],
+            readiness: None,
+        };
+        let configured = preset.configure(base).unwrap();
+        let RunSpec::JavaJar { cds, jvm_args, .. } = configured.run else {
+            panic!("expected JavaJar");
+        };
+        assert!(cds);
+        assert!(jvm_args.iter().any(|a| a == "-XX:TieredStopAtLevel=1"));
+        assert!(jvm_args.iter().any(|a| a == "-XX:+UseStringDeduplication"));
+        assert!(!jvm_args.iter().any(|a| a == "-Xmx2g"));
+    }
 }

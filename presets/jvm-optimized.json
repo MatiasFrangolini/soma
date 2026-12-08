@@ -3,6 +3,11 @@
   "name": "JVM optimizada",
   "jvm_args": [
     "-XX:+UseG1GC",
+    "-XX:+TieredCompilation",
+    "-XX:TieredStopAtLevel=1",
+    "-XX:ReservedCodeCacheSize=96m",
+    "-XX:+UseStringDeduplication",
+    "-XX:SoftRefLRUPolicyMSPerMB=100",
     "-Xms64m",
     "-Xmx768m",
     "-XX:MinHeapFreeRatio=10",

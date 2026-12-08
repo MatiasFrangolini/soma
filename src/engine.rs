@@ -539,7 +539,9 @@ impl Engine {
                         .to_string_lossy()
                         .into(),
                 );
-                let code = self.execute(command, &env, cancel, None)?;
+                let mut build_env = env.clone();
+                model::ensure_fast_maven_opts(&mut build_env);
+                let code = self.execute(command, &build_env, cancel, None)?;
                 if code != 0 || cancel.load(Ordering::SeqCst) {
                     return Ok(code);
                 }
@@ -578,6 +580,7 @@ impl Engine {
             RunSpec::JavaJar {
                 artifact,
                 snapshot,
+                cds,
                 jvm_args,
                 args,
             } => {
@@ -615,6 +618,36 @@ impl Engine {
                     "-Dstdout.encoding=UTF-8".into(),
                     "-Dstderr.encoding=UTF-8".into(),
                 ];
+                if *cds
+                    && !*snapshot
+                    && !jvm_args.iter().any(|a| {
+                        a.starts_with("-XX:SharedArchiveFile=")
+                            || a.contains("AutoCreateSharedArchive")
+                    })
+                {
+                    let jdk_dir = c
+                        .jdk
+                        .as_ref()
+                        .map(|jdk| model::resolve(p, jdk))
+                        .or_else(|| {
+                            env.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("JAVA_HOME"))
+                                .map(|(_, v)| PathBuf::from(v))
+                        });
+                    if jdk_dir
+                        .as_deref()
+                        .and_then(model::jdk_major_version)
+                        .is_some_and(|major| major >= 19)
+                    {
+                        let archive = self
+                            .store
+                            .home
+                            .join("builds")
+                            .join(format!("{}-{}.jsa", p.id, c.id));
+                        arguments.push("-XX:+AutoCreateSharedArchive".into());
+                        arguments.push(format!("-XX:SharedArchiveFile={}", archive.display()));
+                    }
+                }
                 arguments.extend(jvm_args.clone());
                 arguments.push("-jar".into());
                 arguments.push(path.to_string_lossy().into());

@@ -130,10 +130,13 @@ pub(crate) fn doctor(store: &Store, directory: &Path, config: &str, docker: bool
             );
         }
         let ok = checks.iter().all(|check| check["ok"] == true);
+        let host = crate::resources::host_resources();
         Ok(
             json!({"ok":ok,"code":if ok {Value::Null}else{json!("preflight_failed")},
             "project":project.id,"config":config,"directory":project.directory,
             "env_file":test.env_file,"override_names":test.env.keys().collect::<Vec<_>>(),
+            "parallel_safe":test.parallel_safe,"max_forks":test.max_forks,
+            "host_resources":host,
             "checks":checks,"next_action":if ok {"submit_job"}else{"fix_test_environment"},
             "limits":["No ejecuta Maven ni tests", "No hereda el entorno del runtime", "No prueba bases, credenciales ni compatibilidad de proveedores"]}),
         )

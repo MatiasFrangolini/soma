@@ -108,12 +108,13 @@ Usá el directorio de datos habitual para compartir el dueño y la cola. Reserv�
 
 ```powershell
 soma-cli jobs configs --path C:\repos\mi-worktree
-soma-cli jobs submit --path C:\repos\mi-worktree --config tests --kind test -- -pl commons -am -Dtest=ExampleTest -Dsurefire.failIfNoSpecifiedTests=false test
+soma-cli jobs submit --path C:\repos\mi-worktree --config tests --kind test [--serial] -- -pl commons -am -Dtest=ExampleTest -Dsurefire.failIfNoSpecifiedTests=false test
 soma-cli jobs list --path C:\repos\mi-worktree --summary --limit 10
 soma-cli jobs wait --job ID --timeout 600 --summary
 soma-cli jobs status --job ID
 soma-cli jobs logs --job ID --tail 200
 soma-cli jobs release --job ID --participant MI_PARTICIPACION
+soma-cli jobs cancel --job ID [--force]
 ```
 
 `submit` requiere argumentos Maven después de `--` y no ejecuta un `test` implícito. `--help` antes de `--` muestra ayuda sin iniciar el dueño. Las opciones desconocidas de Soma se rechazan antes de iniciar un trabajo; después de `--`, los argumentos se entregan a Maven.
@@ -155,9 +156,18 @@ soma-cli jobs doctor --path C:\repos\mi-worktree --config isolated --data-dir C:
 
 Un clon compartido conserva las rutas internas referidas al proyecto registrado y las resuelve para cada checkout al usarse; un clon aislado conserva las rutas del checkout elegido. Las rutas externas explícitas permanecen externas.
 
-`submit` abre/reutiliza Soma y devuelve `job_id` y `participant_id`. Pedidos iguales sobre el mismo checkout, entradas, entorno, selección y adaptador comparten el trabajo mientras está pendiente o activo. Después de terminar, otro pedido ejecuta Maven de nuevo. Guardá ambos IDs. Retirar tu participación solo cancela cuando no quedan otras; un timeout de `wait` conserva tu participación. Cerrar la ventana cancela todos sus trabajos. Consultar resultados o logs con la ventana cerrada no la abre.
+`submit` abre/reutiliza Soma y devuelve `job_id` y `participant_id`. Pedidos iguales sobre el mismo checkout, entradas, entorno, selección, modo `--serial` y adaptador comparten el trabajo mientras está pendiente o activo. Después de terminar, otro pedido ejecuta Maven de nuevo. Guardá ambos IDs. Retirar tu participación con `jobs release` solo cancela cuando no quedan otras; un timeout de `wait` conserva tu participación. `jobs cancel --job ID` cancela directamente el trabajo sin requerir `participant_id` cuando tiene uno o ningún participante activo, y exige `--force` si hay múltiples participantes activos. Cerrar la ventana cancela todos sus trabajos. Consultar resultados o logs con la ventana cerrada no la abre.
 
-La raíz de `projects.json` admite `job_concurrency` entre 1 y 3; por defecto es 1. El valor se carga al iniciar el dueño. Trabajos de distintos checkouts pueden avanzar a la vez; un checkout sigue protegido por su lease y se elige otro trabajo listo cuando el suyo está ocupado. La concurrencia no aísla bases de datos, puertos ni proveedores. El `job_adapter` sigue siendo responsable de respetar la política de recursos de la máquina. `jobs status` devuelve `wait_reason`: `soma_queue`, `checkout_in_use` o `resource_admission`; las duraciones siguen separadas en `timings`. Un dueño existente conserva su configuración hasta su cierre normal; no cierres un dueño ajeno para aplicarla. Las versiones anteriores no aceptan el campo nuevo si se configura explícitamente.
+### Autorregulación de recursos y detección de cierres anormales
+
+Cada trabajo finito corre en un Win32 Job Object con prioridad `BelowNormal` (sin limitar núcleos por CPU, para mantener fluido el escritorio) y calcula su presupuesto de paralelismo al admitirse (`resource_budget`):
+
+- **RAM libre y reserva:** usa la memoria física libre actual menos `job_ram_reserve_mb` (en la raíz de `projects.json`, por defecto `3584` MiB). El costo por fork se estima con el percentil 75 histórico del proyecto combinando `sampled_peak_private_working_set_bytes` y el pico de contenedores Testcontainers (`sampled_peak_docker_bytes`), con un piso conservador de `1536` MiB cuando no hay historial.
+- **Control por proyecto:** cada entrada de `test_configs` admite `parallel_safe` (`true`/`false`, por defecto conservador `false` si tampoco se declara `max_forks`) y `max_forks` (`>= 1`). Para suites que fallan en paralelo, `jobs submit --serial` fuerza `-DforkCount=1`.
+- **Builds sin tests (`--kind build`):** no se limitan a un hilo; si no se pasó `-T`/`--threads`, Soma inyecta `-T 1C` (o los núcleos libres si comparte concurrencia) y preserva cualquier `-T` explícito.
+- **Integridad del veredicto:** si un proceso del árbol Maven muere de forma anormal (por ejemplo, al matar `java.exe` manualmente aunque `mvnw.cmd` devuelva `0`) o si Maven termina con `0` sin completar `BUILD SUCCESS`, el trabajo queda `interrupted` y nunca `completed`/`passed`.
+
+La raíz de `projects.json` admite `job_concurrency` entre 1 y 3; por defecto es 1 (priorizando correr un trabajo con todos los recursos disponibles). El valor se carga al iniciar el dueño. Trabajos de distintos checkouts pueden avanzar a la vez; un checkout sigue protegido por su lease y se elige otro trabajo listo cuando el suyo está ocupado. La concurrencia no aísla bases de datos, puertos ni proveedores. El `job_adapter` recibe también `kind` y `budget` en `request.json`. `jobs status` devuelve `wait_reason`: `soma_queue`, `checkout_in_use` o `resource_admission`; las duraciones siguen separadas en `timings`. Un dueño existente conserva su configuración hasta su cierre normal; no cierres un dueño ajeno para aplicarla. Las versiones anteriores no aceptan campos nuevos si se configuran explícitamente.
 
 Los proyectos Maven nuevos reciben `test_configs`; en proyectos existentes agregá una configuración separada:
 

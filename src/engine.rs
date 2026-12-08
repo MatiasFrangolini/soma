@@ -19,11 +19,17 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Security::SECURITY_ATTRIBUTES,
-    System::{JobObjects::*, Pipes::CreatePipe, Threading::*},
+    System::{
+        IO::{CreateIoCompletionPort, GetQueuedCompletionStatus},
+        JobObjects::*,
+        Pipes::CreatePipe,
+        Threading::*,
+    },
 };
 
 const VISIBLE: usize = 2 * 1024 * 1024;
 const DISK: u64 = 10 * 1024 * 1024;
+const JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
 #[cfg(test)]
 #[path = "observation_tests.rs"]
 mod observation_tests;
@@ -46,6 +52,7 @@ pub struct Status {
     pub exit_code: Option<u32>,
     pub error: Option<String>,
     pub forced: bool,
+    pub abnormal_exit: bool,
     pub started_at: Option<u64>,
     pub directory: Option<PathBuf>,
     pub branch: Option<String>,
@@ -66,6 +73,7 @@ impl Default for Status {
             exit_code: None,
             error: None,
             forced: false,
+            abnormal_exit: false,
             started_at: None,
             directory: None,
             branch: None,
@@ -295,9 +303,14 @@ impl Engine {
         Arc::new(Self { logs: Arc::new(Mutex::new(logs)), store,
             state: Mutex::new(Status::default()), cancel: Mutex::new(None), health: Mutex::new(None) })
     }
-    pub(crate) fn execute_finite(&self, command: CommandSpec, env: &BTreeMap<String, String>,
-        cancel: &Arc<AtomicBool>) -> Result<u32> {
-        self.execute(command, env, cancel, None)
+    pub(crate) fn execute_finite(
+        &self,
+        command: CommandSpec,
+        env: &BTreeMap<String, String>,
+        cancel: &Arc<AtomicBool>,
+        sample_docker: bool,
+    ) -> Result<FiniteOutcome> {
+        self.execute_internal(command, env, cancel, None, true, sample_docker)
     }
     pub fn status(&self) -> Status {
         self.state.lock().unwrap().clone()
@@ -636,12 +649,24 @@ impl Engine {
         cancel: &Arc<AtomicBool>,
         readiness: Option<&crate::readiness::Readiness>,
     ) -> Result<u32> {
+        self.execute_internal(command, env, cancel, readiness, false, false)
+            .map(|outcome| outcome.exit_code)
+    }
+    fn execute_internal(
+        &self,
+        command: CommandSpec,
+        env: &BTreeMap<String, String>,
+        cancel: &Arc<AtomicBool>,
+        readiness: Option<&crate::readiness::Readiness>,
+        below_normal: bool,
+        sample_docker: bool,
+    ) -> Result<FiniteOutcome> {
         let exe = std::env::current_exe()
             .map_err(|e| e.to_string())?
             .parent()
             .unwrap()
             .join("soma-cli.exe");
-        let mut worker = NativeWorker::spawn(&exe)?;
+        let mut worker = NativeWorker::spawn(&exe, below_normal)?;
         let _health_lease = HealthLease(&self.health);
         if let Some(spec) = readiness {
             let operation_id = self.status().operation_id;
@@ -665,13 +690,16 @@ impl Engine {
         }
         let out = worker.output.take().unwrap();
         let err = worker.error.take().unwrap();
+        let maven_output = Arc::new(MavenOutputFlags::default());
         let readers = [out, err]
             .into_iter()
             .map(|mut file| {
                 let logs = self.logs.clone();
+                let tracker = maven_output.clone();
                 std::thread::spawn(move || {
                     let mut buf = [0; 8192];
                     let mut pending = Vec::with_capacity(8196);
+                    let mut line_carry = String::new();
                     loop {
                         match file.read(&mut buf) {
                             Ok(0) | Err(_) => break,
@@ -681,7 +709,9 @@ impl Engine {
                             match std::str::from_utf8(&pending) {
                                 Ok(s) => {
                                     if !s.is_empty() {
-                                        logs.lock().unwrap().append(s.replace('\0', ""));
+                                        let cleaned = s.replace('\0', "");
+                                        tracker.observe(&cleaned, &mut line_carry);
+                                        logs.lock().unwrap().append(cleaned);
                                     }
                                     pending.clear();
                                     break;
@@ -689,10 +719,10 @@ impl Engine {
                                 Err(e) => {
                                     let valid = e.valid_up_to();
                                     if valid > 0 {
-                                        logs.lock().unwrap().append(
-                                            String::from_utf8_lossy(&pending[..valid])
-                                                .replace('\0', ""),
-                                        );
+                                        let cleaned = String::from_utf8_lossy(&pending[..valid])
+                                            .replace('\0', "");
+                                        tracker.observe(&cleaned, &mut line_carry);
+                                        logs.lock().unwrap().append(cleaned);
                                     }
                                     let skip = valid + e.error_len().unwrap_or(0);
                                     pending.drain(..skip);
@@ -706,27 +736,59 @@ impl Engine {
                         }
                     }
                     if !pending.is_empty() {
-                        logs.lock()
-                            .unwrap()
-                            .append(String::from_utf8_lossy(&pending).into());
+                        let cleaned = String::from_utf8_lossy(&pending).into_owned();
+                        tracker.observe(&cleaned, &mut line_carry);
+                        logs.lock().unwrap().append(cleaned);
+                    }
+                    if !line_carry.is_empty() {
+                        tracker.observe_line(&line_carry);
                     }
                 })
             })
             .collect::<Vec<_>>();
+        let docker_stop = Arc::new(AtomicBool::new(false));
+        let docker_peak = Arc::new(Mutex::new((None::<u64>, 0u64)));
+        let docker_sampler = sample_docker.then(|| {
+            let stop = docker_stop.clone();
+            let peak = docker_peak.clone();
+            let env_copy = env.clone();
+            std::thread::spawn(move || {
+                // Sample Testcontainers memory every 5 seconds without blocking the worker loop.
+                let mut next = Instant::now() + Duration::from_secs(3);
+                while !stop.load(Ordering::Relaxed) {
+                    if Instant::now() >= next {
+                        if let Some(bytes) = crate::resources::sample_testcontainers_memory(&env_copy) {
+                            let mut guard = peak.lock().unwrap();
+                            if bytes > 0 {
+                                guard.0 = Some(bytes.max(guard.0.unwrap_or(0)));
+                            }
+                            guard.1 += 1;
+                        }
+                        next = Instant::now() + Duration::from_secs(5);
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            })
+        });
         let mut usage = crate::resources::TreeUsage { phase: self.status().phase, ..Default::default() };
         let mut next_sample = Instant::now();
         let mut stop_at = None;
         let mut forced = false;
+        let mut abnormal_exit = false;
         let ready_target = readiness.map(|spec| spec.target()).transpose()?;
         let startup_at = Instant::now();
         let mut next_probe = Instant::now();
         let mut checking_ready = readiness.is_some();
         loop {
             let done = unsafe { WaitForSingleObject(worker.process.0 as HANDLE, 75) };
+            if worker.poll_abnormal_exit() {
+                abnormal_exit = true;
+            }
             if done == WAIT_OBJECT_0 {
                 break;
             }
             if done == WAIT_FAILED {
+                docker_stop.store(true, Ordering::Relaxed);
                 return Err("Falló la espera del proceso".into());
             }
             if Instant::now() >= next_sample {
@@ -783,6 +845,18 @@ impl Engine {
             WaitForSingleObject(worker.process.0 as HANDLE, 2000);
             GetExitCodeProcess(worker.process.0 as HANDLE, &mut code);
         }
+        if worker.poll_abnormal_exit() {
+            abnormal_exit = true;
+        }
+        docker_stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = docker_sampler {
+            let _ = handle.join();
+        }
+        {
+            let guard = docker_peak.lock().unwrap();
+            usage.sampled_peak_docker_bytes = guard.0;
+            usage.docker_samples = guard.1;
+        }
         usage.accounting(worker.job.0 as HANDLE);
         self.state.lock().unwrap().resource_usage.push(usage);
         drop(worker);
@@ -793,9 +867,16 @@ impl Engine {
             let mut s = self.state.lock().unwrap();
             s.worker_pid = None;
             s.forced |= forced;
+            s.abnormal_exit |= abnormal_exit;
         }
         self.note(format!("Proceso finalizado · código {code}"));
-        Ok(code)
+        Ok(FiniteOutcome {
+            exit_code: code,
+            abnormal_exit,
+            saw_maven_banner: maven_output.saw_maven_banner.load(Ordering::Relaxed),
+            saw_build_success: maven_output.saw_build_success.load(Ordering::Relaxed),
+            saw_build_failure: maven_output.saw_build_failure.load(Ordering::Relaxed),
+        })
     }
     pub fn switch_branch(&self, project: &str, directory: Option<&Path>, branch: &str) -> Value {
         let state = self.state.lock().unwrap();
@@ -811,6 +892,74 @@ impl Engine {
         result.unwrap_or_else(crate::error)
     }
 }
+pub(crate) struct FiniteOutcome {
+    pub exit_code: u32,
+    pub abnormal_exit: bool,
+    pub saw_maven_banner: bool,
+    pub saw_build_success: bool,
+    pub saw_build_failure: bool,
+}
+
+#[derive(Default)]
+struct MavenOutputFlags {
+    saw_maven_banner: AtomicBool,
+    saw_build_success: AtomicBool,
+    saw_build_failure: AtomicBool,
+}
+
+impl MavenOutputFlags {
+    fn observe(&self, chunk: &str, carry: &mut String) {
+        carry.push_str(chunk);
+        while let Some(pos) = carry.find('\n') {
+            let line = carry[..pos].to_owned();
+            carry.drain(..=pos);
+            self.observe_line(&line);
+        }
+        if carry.len() > 8192 {
+            let tail = carry.len() - 4096;
+            let mut start = tail;
+            while !carry.is_char_boundary(start) {
+                start += 1;
+            }
+            carry.drain(..start);
+        }
+    }
+    fn observe_line(&self, raw: &str) {
+        let stripped = strip_ansi(raw);
+        let line = stripped.trim();
+        if line.contains("Scanning for projects")
+            || line.contains("[INFO] ---")
+            || line.contains("T E S T S")
+        {
+            self.saw_maven_banner.store(true, Ordering::Relaxed);
+        }
+        if line.contains("BUILD SUCCESS") {
+            self.saw_build_success.store(true, Ordering::Relaxed);
+        }
+        if line.contains("BUILD FAILURE") {
+            self.saw_build_failure.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 struct Owned(isize);
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -823,6 +972,7 @@ impl Drop for Owned {
 }
 struct NativeWorker {
     job: Owned,
+    completion_port: Option<Owned>,
     process: Owned,
     pid: u32,
     input: File,
@@ -830,7 +980,34 @@ struct NativeWorker {
     error: Option<File>,
 }
 impl NativeWorker {
-    fn spawn(exe: &Path) -> Result<Self> {
+    fn poll_abnormal_exit(&self) -> bool {
+        let Some(port) = &self.completion_port else {
+            return false;
+        };
+        let mut abnormal = false;
+        unsafe {
+            loop {
+                let mut msg = 0u32;
+                let mut key = 0usize;
+                let mut overlapped = std::ptr::null_mut();
+                if GetQueuedCompletionStatus(
+                    port.0 as HANDLE,
+                    &mut msg,
+                    &mut key,
+                    &mut overlapped,
+                    0,
+                ) == 0
+                {
+                    break;
+                }
+                if msg == JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS {
+                    abnormal = true;
+                }
+            }
+        }
+        abnormal
+    }
+    fn spawn(exe: &Path, below_normal: bool) -> Result<Self> {
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
@@ -839,6 +1016,10 @@ impl NativeWorker {
             let job = Owned(job as isize);
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if below_normal {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+                info.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+            }
             if SetInformationJobObject(
                 job.0 as HANDLE,
                 JobObjectExtendedLimitInformation,
@@ -848,6 +1029,27 @@ impl NativeWorker {
             {
                 return Err("No se pudo limitar el árbol de procesos".into());
             }
+            let port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1);
+            let completion_port = if !port.is_null() {
+                let port = Owned(port as isize);
+                let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+                    CompletionKey: std::ptr::null_mut(),
+                    CompletionPort: port.0 as HANDLE,
+                };
+                if SetInformationJobObject(
+                    job.0 as HANDLE,
+                    JobObjectAssociateCompletionPortInformation,
+                    &assoc as *const _ as *const _,
+                    std::mem::size_of_val(&assoc) as u32,
+                ) != 0
+                {
+                    Some(port)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let (input_read, input_write) = pipe()?;
             let (output_read, output_write) = pipe()?;
             let (error_read, error_write) = pipe()?;
@@ -927,6 +1129,7 @@ impl NativeWorker {
             drop(error_write);
             Ok(Self {
                 job,
+                completion_port,
                 process: process_handle,
                 pid: process.dwProcessId,
                 input: input_write,

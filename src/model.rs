@@ -48,13 +48,15 @@ pub struct Settings {
     pub job_adapter: Option<CommandSpec>,
     #[serde(default = "default_job_concurrency", skip_serializing_if = "is_default_job_concurrency")]
     pub job_concurrency: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_ram_reserve_mb: Option<u64>,
 }
 fn default_job_concurrency() -> usize { 1 }
 fn is_default_job_concurrency(value: &usize) -> bool { *value == 1 }
 impl Default for Settings {
     fn default() -> Self {
         Self { schema_version: 1, projects: vec![], maven_adapter: None,
-            job_adapter: None, job_concurrency: default_job_concurrency() }
+            job_adapter: None, job_concurrency: default_job_concurrency(), job_ram_reserve_mb: None }
     }
 }
 fn version() -> u32 {
@@ -87,6 +89,10 @@ pub struct TestConfig {
     pub inputs: Vec<String>,
     #[serde(default)]
     pub input_excludes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_safe: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_forks: Option<u32>,
 }
 impl TestConfig {
     pub fn context(&self) -> Config {
@@ -324,6 +330,9 @@ impl Store {
                 validate_id(&config.id)?;
                 if !test_configs.insert(config.id.clone()) {
                     return Err("ID de configuración de pruebas duplicado".into());
+                }
+                if config.max_forks == Some(0) {
+                    return Err(format!("{}/{}: max_forks debe ser al menos 1", p.id, config.id));
                 }
             }
             for c in &p.configs {
@@ -609,7 +618,8 @@ impl Store {
         let test_configs = if dir.join("pom.xml").is_file() {
             vec![TestConfig { id: "tests".into(), name: "Tests".into(), env_file: None,
                 env: BTreeMap::new(), jdk: configs.first().and_then(|c| c.jdk.clone()),
-                inputs: default_inputs(), input_excludes: vec![] }]
+                inputs: default_inputs(), input_excludes: vec![],
+                parallel_safe: None, max_forks: None }]
         } else { vec![] };
         s.projects.push(Project {
             id: id.clone(),

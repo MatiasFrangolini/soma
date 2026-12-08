@@ -211,6 +211,7 @@ fn dispatch(engine: &Arc<Engine>, jobs: &Arc<crate::jobs::Jobs>, r: &Value) -> V
         },
         "job_list" => jobs.list(r),
         "job_release" => jobs.release(r["job"].as_str().unwrap_or(""), r["participant"].as_str().unwrap_or("")),
+        "job_cancel" => jobs.cancel(r["job"].as_str().unwrap_or(""), r["force"] == true),
         "job_logs" => jobs.logs(r["job"].as_str().unwrap_or(""), r),
         "job_started" => jobs.started(r["job"].as_str().unwrap_or(""), r["token"].as_str().unwrap_or(""),
             serde_json::from_value(r["args"].clone()).unwrap_or_default()),

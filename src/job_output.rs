@@ -82,6 +82,7 @@ pub(crate) fn compact(job: &Value) -> Value {
         "forced",
         "error",
         "resource_usage",
+        "resource_budget",
         "timings",
     ] {
         value[key] = job[key].clone();

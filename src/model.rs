@@ -46,20 +46,18 @@ pub struct Settings {
     pub maven_adapter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_adapter: Option<CommandSpec>,
-    #[serde(default = "default_job_concurrency", skip_serializing_if = "is_default_job_concurrency")]
-    pub job_concurrency: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_concurrency: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_ram_reserve_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maven_daemon: Option<bool>,
 }
-fn default_job_concurrency() -> usize { 1 }
-fn is_default_job_concurrency(value: &usize) -> bool { *value == 1 }
 fn is_false(value: &bool) -> bool { !*value }
 impl Default for Settings {
     fn default() -> Self {
         Self { schema_version: 1, projects: vec![], maven_adapter: None,
-            job_adapter: None, job_concurrency: default_job_concurrency(), job_ram_reserve_mb: None,
+            job_adapter: None, job_concurrency: None, job_ram_reserve_mb: None,
             maven_daemon: None }
     }
 }
@@ -322,8 +320,8 @@ impl Store {
         if value.schema_version != 1 {
             return Err("schema_version debe ser 1".into());
         }
-        if !(1..=3).contains(&value.job_concurrency) {
-            return Err("job_concurrency debe estar entre 1 y 3".into());
+        if value.job_concurrency == Some(0) {
+            return Err("job_concurrency debe ser mayor que cero".into());
         }
         let mut ids = std::collections::HashSet::new();
         for p in &value.projects {

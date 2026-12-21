@@ -109,10 +109,10 @@ try {
     $serialArgs=(Get-Content (Join-Path $fixture 'last-args.txt') -Raw).Trim()
     Assert ($serialArgs -match '-DforkCount=1' -and $serialArgs -notmatch '-DforkCount=4') "--serial overrides explicit -DforkCount ($serialArgs)"
 
-    # 3. kind=build injects -T 1C and preserves explicit -T
+    # 3. kind=build uses the adaptive thread budget and preserves explicit -T
     $buildAuto=Call @('jobs','submit','--path',$fixture,'--config','tests','--kind','build','--wait','--summary','--','compile')
     $buildAutoArgs=(Get-Content (Join-Path $fixture 'last-args.txt') -Raw).Trim()
-    Assert ($buildAuto.Code -eq 0 -and $buildAutoArgs -match '-T 1C') "Build without -T injects -T 1C ($buildAutoArgs)"
+    Assert ($buildAuto.Code -eq 0 -and $buildAutoArgs -match "-T $($buildAuto.Value.resource_budget.effective_threads)\b") "Build without -T uses assigned threads ($buildAutoArgs)"
     $buildExplicit=Call @('jobs','submit','--path',$fixture,'--config','tests','--kind','build','--wait','--summary','--','-T2','compile')
     $buildExplicitArgs=(Get-Content (Join-Path $fixture 'last-args.txt') -Raw).Trim()
     Assert ($buildExplicit.Code -eq 0 -and $buildExplicitArgs -match '-T2' -and $buildExplicitArgs -notmatch '-T 1C') "Build preserves explicit -T2 ($buildExplicitArgs)"

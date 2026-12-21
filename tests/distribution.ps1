@@ -92,7 +92,7 @@ Assert (@($pathConfig.projects[0].configs|Where-Object {$null -ne $_.jdk}).Count
 try {
     $built=Invoke-SomaCli $second @('build','--project',$mavenProject.project,'--wait','--data-dir',$mavenData)
     $logs=Invoke-SomaCli $second @('logs','--data-dir',$mavenData)
-    Assert ($built.status.state -eq 'exited' -and $logs.text.Contains('MAVEN_ARGS=package')) 'New Maven presets execute the repo wrapper without a personal adapter, including paths with spaces and ampersands'
+    Assert ($built.status.state -eq 'exited' -and $logs.text.Contains('MAVEN_ARGS=-T 1C -DskipTests package')) 'New Maven presets execute the repo wrapper without a personal adapter, including paths with spaces and ampersands'
     $pathRun=Invoke-SomaCli $second @('run','--project',$pathConfig.projects[0].id,'--config','jvm-optimized','--wait','--data-dir',$pathData) -JavaHome ''
     $pathLogs=(Invoke-SomaCli $second @('logs','--data-dir',$pathData) -JavaHome '').text
     Assert ($pathRun.status.state -eq 'exited' -and $pathLogs.Contains('MAX_HEAP=805306368')) 'Without JAVA_HOME the packaged application builds and executes Java from the users PATH'

@@ -191,7 +191,7 @@ struct Entry {
     external_since: Option<Instant>,
     retry_at: Option<Instant>,
     prepared: Option<Instant>,
-    adapter_started: Option<Instant>,
+    admission_started: Option<Instant>,
     maven_started: Option<Instant>,
     event_token: String,
     runner: Option<Arc<Engine>>,
@@ -208,6 +208,7 @@ impl Entry {
     }
 }
 struct State {
+    cpu: crate::resources::CpuLoad,
     entries: BTreeMap<String, Entry>,
     preparing: VecDeque<String>,
     ready: VecDeque<String>,
@@ -218,6 +219,11 @@ struct State {
     history_error: Option<String>,
     archive: Option<crate::job_history::Archive>,
 }
+fn worker_count(limit: Option<usize>) -> usize {
+    let cores = crate::resources::host_resources().logical_cores as usize;
+    limit.unwrap_or(cores).min(cores).min(PENDING)
+}
+
 impl State {
     fn account_checkout_wait(&mut self) {
         let now = Instant::now();
@@ -482,7 +488,7 @@ fn plan(store: &Store, request: &Request, inventory: &crate::inventory::Inventor
 }
 impl Jobs {
     pub fn new(store: Store) -> Result<Arc<Self>> {
-        let concurrency = store.load()?.job_concurrency;
+        let concurrency = worker_count(store.load()?.job_concurrency);
         fs::create_dir_all(store.home.join("jobs")).map_err(|e| e.to_string())?;
         let archive = crate::job_history::Archive::open(&store);
         let mut recovered = Vec::new();
@@ -492,6 +498,7 @@ impl Jobs {
             preparing: VecDeque::new(),
             ready: VecDeque::new(),
             active_checkouts: BTreeSet::new(),
+            cpu: Default::default(),
             active_allocated_cores: BTreeMap::new(),
             active_allocated_ram_mb: BTreeMap::new(),
             closing: false,
@@ -537,7 +544,7 @@ impl Jobs {
                     external_since: None,
                     retry_at: None,
                     prepared: None,
-                    adapter_started: None,
+                    admission_started: None,
                     maven_started: None,
                     event_token: String::new(),
                     runner: None,
@@ -691,7 +698,7 @@ impl Jobs {
                 external_since: None,
                 retry_at: None,
                 prepared: None,
-                adapter_started: None,
+                admission_started: None,
                 maven_started: None,
                 event_token: identity("event"),
                 runner: None,
@@ -977,15 +984,50 @@ impl Jobs {
             self.preparing.store(false, Ordering::SeqCst);
         }
     }
+    fn allocation(state: &State, plan: &Plan, request: &Request,
+        host: &crate::resources::HostResources, idle: u32) -> Option<crate::resources::ResourceBudget> {
+        let active_cores = state.active_allocated_cores.values().copied().fold(0u32, u32::saturating_add);
+        let active_reserved_ram_mb: u64 = state
+            .active_allocated_ram_mb
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        let historical_ram_per_fork_mb = if request.kind == "test" {
+            Self::historical_ram_per_fork_mb(state, &plan.project.id)
+        } else {
+            None
+        };
+
+        let explicit_threads = parse_explicit_threads(&plan.args, host.logical_cores);
+        let explicit_forks = parse_explicit_forks(&plan.args, host.logical_cores);
+        crate::resources::admit(&crate::resources::BudgetInput {
+            kind: request.kind.clone(),
+            host: host.clone(),
+            active_cores,
+            active_reserved_ram_mb,
+            reserve_ram_mb: plan.ram_reserve_mb,
+            historical_ram_per_fork_mb,
+            parallel_safe: plan.parallel_safe,
+            max_forks: plan.max_forks,
+            module_count: parse_selected_module_count(&plan.args, plan.modules.len()),
+            explicit_threads,
+            explicit_forks,
+            serial: plan.serial,
+        }, idle)
+    }
     fn execute_loop(self: Arc<Self>) {
         loop {
-            let (id, plan, request, cancel, lease) = {
+            let (id, plan, request, cancel, lease, budget) = {
                 let mut state = self.state.lock().unwrap();
                 loop {
                     if state.closing { return; }
                     let mut seen = BTreeSet::new();
                     let now = Instant::now();
                     let mut wake = None;
+                    let mut allocation = None;
+                    let mut blocked = Vec::new();
+                    let host = crate::resources::host_resources();
+                    let idle = state.cpu.idle_cores(host.logical_cores);
                     let position = state.ready.iter().position(|id| {
                         let Some(entry) = state.entries.get(id) else { return false };
                         let path = &entry.record.directory;
@@ -994,8 +1036,22 @@ impl Jobs {
                             wake = Some(wake.map_or(retry, |old: Instant| old.min(retry)));
                             return false;
                         }
+                        allocation = Self::allocation(&state, entry.plan.as_ref().unwrap(),
+                            entry.request.as_ref().unwrap(), &host, idle);
+                        if allocation.is_none() {
+                            let retry = now + Duration::from_millis(500);
+                            wake = Some(wake.map_or(retry, |old| old.min(retry)));
+                            if entry.record.state != "waiting_resources" { blocked.push(id.clone()); }
+                            return false;
+                        }
                         true
                     });
+                    for id in blocked {
+                        self.update(&mut state, &id, |e| {
+                            e.record.state = "waiting_resources".into();
+                            e.admission_started.get_or_insert(now);
+                        });
+                    }
                     let Some(position) = position else {
                         state = match wake {
                             Some(at) => self.changed.wait_timeout(state, at.saturating_duration_since(Instant::now())).unwrap().0,
@@ -1023,16 +1079,20 @@ impl Jobs {
                     let retry_ms = entry.external_since.map(ms).unwrap_or(0);
                     entry.record.timings.checkout_wait_ms = Some(checkout_ms);
                     entry.record.timings.checkout_retry_wait_ms = Some(retry_ms);
-                    entry.record.timings.worker_wait_ms = entry.prepared.map(|at| ms(at).saturating_sub(checkout_ms + retry_ms));
+                    entry.record.timings.worker_wait_ms = entry.prepared.map(|at| ms(at).saturating_sub(checkout_ms + retry_ms + entry.admission_started.map(ms).unwrap_or(0)));
                     let plan = entry.plan.take().expect("queued job has a plan");
                     let request = entry.request.clone().expect("queued job has a request");
                     let cancel = entry.cancel.clone();
                     state.ready.remove(position);
                     state.active_checkouts.insert(plan.project.directory.clone());
-                    break (id, plan, request, cancel, lease);
+                    let budget = allocation.unwrap();
+                    let (cores, ram) = budget.claim();
+                    state.active_allocated_cores.insert(id.clone(), cores);
+                    state.active_allocated_ram_mb.insert(id.clone(), ram);
+                    break (id, plan, request, cancel, lease, budget);
                 }
             };
-            let result = lease.and_then(|_lease| self.execute(&id, &plan, &request, &cancel));
+            let result = lease.and_then(|_lease| self.execute(&id, &plan, &request, &cancel, budget));
             match result {
                 Ok((outcome, evidence, changed, quiet_maven)) => {
                     let code = outcome.exit_code;
@@ -1138,6 +1198,7 @@ impl Jobs {
         plan: &Plan,
         request: &Request,
         cancel: &Arc<AtomicBool>,
+        budget: crate::resources::ResourceBudget,
     ) -> Result<(crate::engine::FiniteOutcome, Evidence, bool, bool)> {
         if cancel.load(Ordering::SeqCst) { return Err("Trabajo cancelado antes de iniciar Maven".into()); }
         let verification = Instant::now();
@@ -1158,50 +1219,10 @@ impl Jobs {
             .parent()
             .ok_or("Directorio de Soma inválido")?
             .join("soma-cli.exe");
-        let (event_token, prepared, budget) = {
-            let mut state = self.state.lock().unwrap();
-            let active_cores: u32 = state.active_allocated_cores.values().copied().sum();
-            let active_reserved_ram_mb: u64 = state
-                .active_allocated_ram_mb
-                .values()
-                .copied()
-                .fold(0u64, u64::saturating_add);
-            let historical_ram_per_fork_mb = if request.kind == "test" {
-                Self::historical_ram_per_fork_mb(&state, &plan.project.id)
-            } else {
-                None
-            };
-            let host = crate::resources::host_resources();
-            let explicit_threads = parse_explicit_threads(&plan.args, host.logical_cores);
-            let explicit_forks = parse_explicit_forks(&plan.args, host.logical_cores);
-            let budget = crate::resources::calculate_budget(&crate::resources::BudgetInput {
-                kind: request.kind.clone(),
-                host,
-                active_cores,
-                active_reserved_ram_mb,
-                reserve_ram_mb: plan.ram_reserve_mb,
-                historical_ram_per_fork_mb,
-                parallel_safe: plan.parallel_safe,
-                max_forks: plan.max_forks,
-                module_count: parse_selected_module_count(&plan.args, plan.modules.len()),
-                explicit_threads,
-                explicit_forks,
-                serial: plan.serial,
-            });
-            let claimed_cores = if request.kind == "build" {
-                budget.free_cores
-            } else {
-                budget.effective_slots
-            };
-            let claimed_ram_mb = if request.kind == "test" {
-                (budget.effective_slots as u64).saturating_mul(budget.ram_per_fork_mb)
-            } else {
-                0
-            };
-            state.active_allocated_cores.insert(id.into(), claimed_cores);
-            state.active_allocated_ram_mb.insert(id.into(), claimed_ram_mb);
+        let (event_token, prepared) = {
+            let state = self.state.lock().unwrap();
             let entry = state.entries.get(id).ok_or("Trabajo vencido")?;
-            (entry.event_token.clone(), entry.prepared, budget)
+            (entry.event_token.clone(), entry.prepared)
         };
         let mut args = apply_budget_args(&plan.args, &request.kind, &budget);
         args.push(format!("-Dsurefire.reportNameSuffix={id}"));
@@ -1249,12 +1270,13 @@ impl Jobs {
         });
         {
             let mut state = self.state.lock().unwrap();
-            self.prune(&mut state, LOG_BUDGET - ACTIVE_LOG_BUDGET * self.concurrency as u64);
+            let reserved = ACTIVE_LOG_BUDGET * state.active_checkouts.len() as u64;
+            self.prune(&mut state, LOG_BUDGET.saturating_sub(reserved));
             self.update(&mut state, id, |entry| {
                 entry.record.state = "waiting_resources".into();
-                entry.record.timings.soma_queue_ms = prepared.map(ms);
+                entry.record.timings.soma_queue_ms = prepared.map(|at| ms(at).saturating_sub(entry.admission_started.map(ms).unwrap_or(0)));
                 entry.record.resource_budget = Some(budget);
-                entry.adapter_started = Some(Instant::now());
+                entry.admission_started.get_or_insert_with(Instant::now);
                 entry.runner = Some(runner.clone());
             });
         }
@@ -1333,6 +1355,7 @@ impl Jobs {
             return crate::error("Trabajo no encontrado");
         };
         if entry.event_token != token
+            || entry.plan.is_some()
             || entry.maven_started.is_some()
             || entry.cancel.load(Ordering::SeqCst)
             || entry.record.state != "waiting_resources"
@@ -1343,7 +1366,7 @@ impl Jobs {
             entry.maven_started = Some(Instant::now());
             entry.record.effective_maven_args = Some(safe_args(&args));
             entry.record.state = "running".into();
-            entry.record.timings.resource_wait_ms = entry.adapter_started.map(ms);
+            entry.record.timings.resource_wait_ms = entry.admission_started.map(ms);
         });
         json!({"ok":true})
     }
@@ -1506,7 +1529,7 @@ impl Jobs {
                 }
             }
         }
-        let concurrency = store.load().map(|settings| settings.job_concurrency).unwrap_or(1);
+        let concurrency = worker_count(store.load().ok().and_then(|settings| settings.job_concurrency));
         json!({"ok":true,"jobs":records,"owner_unavailable":true,"concurrency":concurrency,
             "retained_limit":HISTORY,"log_budget_bytes":LOG_BUDGET})
     }

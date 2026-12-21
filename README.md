@@ -20,7 +20,7 @@ Para proyectos Java necesitás un JDK compatible y Maven (o el Wrapper del repos
 ## Velocidad y bajo consumo en Java
 
 - **JVM optimizada para desarrollo:** los proyectos Maven nuevos crean dos perfiles: **Local** (defaults de la JVM) y **JVM optimizada** (`G1GC`, C1-only `TieredStopAtLevel=1`, `ReservedCodeCacheSize=96m`, `UseStringDeduplication`, `SoftRefLRUPolicyMSPerMB=100`, heap `64–768 MiB` y **Auto-CDS** `cds: true` en JDK 19+ para acelerar el arranque y reducir RAM).
-- **Builds y Maven livianos por defecto:** Soma inyecta `MAVEN_OPTS` C1-only (`64–512 MiB`) cuando el entorno no define uno propio, compila builds sin tests con `-T 1C` y habilita `-DreuseForks=true` en tests. Si instalás `mvnd`, podés activarlo con `"maven_daemon": true` en `projects.json`.
+- **Builds y Maven livianos por defecto:** Soma inyecta `MAVEN_OPTS` C1-only (`64–512 MiB`) cuando el entorno no define uno propio, ajusta la concurrencia de trabajos y los hilos de Maven según CPU y RAM libres y habilita `-DreuseForks=true` en tests. Si instalás `mvnd`, podés activarlo con `"maven_daemon": true` en `projects.json`.
 - **Autorregulación nativa en tests:** cada job corre en un Win32 Job Object con prioridad `BelowNormal` (usa toda la CPU libre sin trabar el escritorio) y calcula su presupuesto `T × forks ≤ S` al admitirse según RAM libre, reserva (`3584 MiB` por defecto) y el pico histórico medido por proyecto (JVM + contenedores Testcontainers).
 
 Para aplicar el preset optimizado a un proyecto ya registrado:

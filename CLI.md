@@ -104,6 +104,20 @@ Usá el directorio de datos habitual para compartir el dueño y la cola. Reserv�
 
 `wait --operation ID` conserva el resultado final después del cierre automático, con `source:"disk"`; se retienen hasta 100 resultados de aplicación o build. Son resultados históricos: no prueban que una API siga disponible. Sin resultado final, la ausencia del dueño sigue siendo un error; un error de permisos nunca habilita la consulta histórica. Los resultados y logs de trabajos Maven mantienen su historial independiente.
 
+### Diagnóstico de cierre del coordinador
+
+En Windows, la CLI solicita separar al coordinador del grupo de procesos que la lanzó. Si Windows lo deniega, mantiene el arranque habitual. En grupos anidados la separación puede ser parcial.
+
+En el directorio de datos, `logs/owner.jsonl` registra hora Unix en milisegundos, PID y evento. Al iniciar con 1 MiB o más, rota a `owner.previous.jsonl`. Para consultar los últimos eventos con la configuración predeterminada:
+
+```powershell
+Get-Content "$HOME\.soma\logs\owner.jsonl" -Tail 20 | ConvertFrom-Json | Select-Object @{n='Hora';e={[DateTimeOffset]::FromUnixTimeMilliseconds($_.ts_ms).LocalDateTime}},pid,event,details
+```
+
+- `start` indica el PID de la CLI, si se aceptó la separación (`breakaway`), si queda algún grupo (`in_job`) y si el grupo consultado termina los procesos al cerrarse (`kill_on_close`, nulo si se desconoce).
+- `close_requested` identifica ventana o IPC. `exit` distingue inactividad, cierre, salida de la ventana y errores de inicio. `panic` indica la ubicación en el código sin copiar el mensaje.
+- `previous_exit_unrecorded` indica que quedó el marcador del coordinador anterior. Puede deberse a una terminación abrupta o a un error de disco. Si una CLI que esperaba un trabajo observó la terminación, `exit_observed` incluye el código de Windows. Correlacioná `details.owner_pid` con el PID de inicio. Puede haber varios observadores o ninguno. El código por sí solo no identifica al responsable.
+
 ## Trabajos Maven independientes
 
 ```powershell

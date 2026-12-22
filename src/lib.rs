@@ -13,6 +13,7 @@ mod job_history;
 pub mod model;
 pub mod observation;
 pub mod owner;
+mod lifecycle;
 pub mod readiness;
 pub mod reports;
 pub mod ui;
@@ -26,6 +27,10 @@ pub fn error(text: impl ToString) -> serde_json::Value {
 }
 
 pub fn launch_windowed(program: &std::path::Path, arguments: &str) -> std::io::Result<()> {
+    launch_with_flags(program, arguments, 0)
+}
+
+fn launch_with_flags(program: &std::path::Path, arguments: &str, flags: u32) -> std::io::Result<()> {
     unsafe {
         use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::*};
         let mut command = wide(&format!("\"{}\" {}", program.display(), arguments));
@@ -41,7 +46,7 @@ pub fn launch_windowed(program: &std::path::Path, arguments: &str) -> std::io::R
             std::ptr::null(),
             std::ptr::null(),
             0,
-            0,
+            flags,
             std::ptr::null(),
             std::ptr::null(),
             &startup,

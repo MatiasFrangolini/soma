@@ -38,13 +38,16 @@ pub fn run() {
         }
         return;
     }
+    let log = crate::lifecycle::start(&store, temporary);
     if let Err(error) = store.initialize() {
+        log.finish("store_error");
         crate::ui::startup_error(&error);
         return;
     }
     let jobs = match Jobs::new(store.clone()) {
         Ok(jobs) => jobs,
         Err(error) => {
+            log.finish("jobs_error");
             crate::ui::startup_error(&error);
             return;
         }
@@ -56,19 +59,19 @@ pub fn run() {
         last_busy: Instant::now(),
     }));
     ipc::serve(engine.clone(), jobs.clone(), control.clone());
-    loop {
+    let reason = loop {
         {
             let mut state = control.lock().unwrap();
             if state.closing {
                 if !engine.status().busy() && !jobs.busy() {
-                    break;
+                    break "close";
                 }
             } else if state.interactive {
                 drop(state);
                 // The same engine, queue, IPC channel and process become visible
                 // only on an explicit show / manual GUI launch.
                 crate::ui::run(engine.clone(), jobs.clone(), control.clone());
-                break;
+                break "window_exit";
             } else if engine.status().busy() || jobs.busy() {
                 state.last_busy = Instant::now();
             } else if state.last_busy.elapsed() >= Duration::from_secs(2) {
@@ -82,10 +85,11 @@ pub fn run() {
                 } else {
                     state.closing = true;
                     jobs.shutdown();
-                    break;
+                    break "idle";
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
+    };
+    log.finish(reason);
 }

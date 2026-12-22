@@ -100,7 +100,7 @@ pub fn request_or_launch(store: &Store, request: &Value) -> Result<Value, Reques
             Err(error) if error.is_absent() => {
                 if !launched {
                     let exe = std::env::current_exe()?.with_file_name("Soma.exe");
-                    crate::launch_windowed(&exe, &format!("--cli-owner --data-dir \"{}\"", store.home.display()))?;
+                    crate::lifecycle::launch(&exe, store)?;
                     launched = true;
                 }
             },
@@ -169,6 +169,7 @@ pub(crate) fn serve(engine: Arc<Engine>, jobs: Arc<crate::jobs::Jobs>, control: 
                             if mutation { owner.last_busy = std::time::Instant::now(); }
                             if command == "show" { owner.interactive = true; }
                             if command == "close" {
+                                crate::lifecycle::event(&engine.store.home, "close_requested", json!({"source":"ipc"}));
                                 owner.closing = true;
                                 jobs.shutdown();
                                 engine.stop();

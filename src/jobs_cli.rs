@@ -105,6 +105,7 @@ fn status(store: &Store, id: &str) -> Value {
         .unwrap_or_else(|e| if e.is_absent() { Jobs::offline(store, id, None) } else { e.response() })
 }
 fn observe_until(store: &Store, id: &str, phase: &str, deadline: Instant, summary: bool) -> Value {
+    let mut observer = None;
     let mut backoff = Duration::from_millis(100);
     loop {
         let request = json!({"command":"job_status", "job":id, "until":phase,"summary":summary});
@@ -116,6 +117,11 @@ fn observe_until(store: &Store, id: &str, phase: &str, deadline: Instant, summar
             state.is_some_and(|state| if phase == "prepared" { state == "preparing" }
                 else { matches!(state,"preparing"|"queued"|"waiting_checkout"|"waiting_resources"|"running"|"cancelling") }));
         if !pending || value["ok"] != true { return value; }
+        if observer.is_none() {
+            if let Some(pid) = value["owner"]["pid"].as_u64() {
+                observer = Some(crate::lifecycle::Observer::new(&store.home, pid as u32));
+            }
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() { return status(store, id); }
         if value["signal"] == true {

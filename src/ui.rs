@@ -784,6 +784,9 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             0
         }
         WM_CLOSE | ipc::CLOSE => {
+            if !ui.owner.lock().unwrap().closing {
+                crate::lifecycle::event(&ui.engine.store.home, "close_requested", serde_json::json!({"source":"window"}));
+            }
             ui.owner.lock().unwrap().closing = true;
             ui.closing = true;
             ui.jobs.shutdown();

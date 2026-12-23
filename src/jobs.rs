@@ -156,6 +156,7 @@ struct Plan {
     modules: Vec<PathBuf>,
     environment: BTreeMap<String, String>,
     wrapper: String,
+    daemon: bool,
     args: Vec<String>,
     adapter: Option<CommandSpec>,
     adapter_digest: String,
@@ -247,6 +248,7 @@ pub struct Jobs {
     preparing: AtomicBool,
     active_test_jobs: Arc<AtomicUsize>,
     concurrency: usize,
+    daemons: Arc<crate::daemons::Pool>,
 }
 pub(crate) fn split_property(args: &[String]) -> Option<Value> {
     args.windows(2).find(|pair| {
@@ -425,20 +427,12 @@ fn plan(store: &Store, request: &Request, inventory: &crate::inventory::Inventor
     let mut environment = model::environment(&project, &config)?;
     model::ensure_fast_maven_opts(&mut environment);
     observed.environment_ms = ms(clock);
-    let wrapper = if settings.maven_daemon == Some(true) {
-        model::find_executable("mvnd", &environment)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| {
-                if project.directory.join("mvnw.cmd").is_file() {
-                    project.directory.join("mvnw.cmd").to_string_lossy().into()
-                } else {
-                    "mvn.cmd".into()
-                }
-            })
-    } else if project.directory.join("mvnw.cmd").is_file() {
-        project.directory.join("mvnw.cmd").to_string_lossy().into()
-    } else {
-        "mvn.cmd".into()
+    let mvnd = if settings.maven_daemon == Some(true) { model::find_executable("mvnd", &environment) } else { None };
+    let daemon = mvnd.is_some();
+    let wrapper = match mvnd {
+        Some(path) => path.to_string_lossy().into_owned(),
+        None if project.directory.join("mvnw.cmd").is_file() => project.directory.join("mvnw.cmd").to_string_lossy().into(),
+        None => "mvn.cmd".into(),
     };
     let args = if request.args.is_empty() {
         vec![if request.kind == "test" {
@@ -473,6 +467,7 @@ fn plan(store: &Store, request: &Request, inventory: &crate::inventory::Inventor
         modules,
         environment,
         wrapper,
+        daemon,
         args,
         adapter: settings.job_adapter,
         adapter_digest,
@@ -552,6 +547,7 @@ impl Jobs {
             );
         }
         let jobs = Arc::new(Self {
+            daemons: Arc::new(crate::daemons::Pool::new(&store.home)),
             inventory: Default::default(),
             store,
             state: Mutex::new(state),
@@ -865,6 +861,8 @@ impl Jobs {
         }
         self.changed.notify_all();
     }
+    /// A temporary owner stays alive while it keeps a warm Maven daemon.
+    pub fn has_warm_daemon(&self) -> bool { !self.daemons.is_empty() }
     pub fn busy(&self) -> bool {
         let state = self.state.lock().unwrap();
         self.preparing.load(Ordering::SeqCst) || !state.active_checkouts.is_empty()
@@ -1049,6 +1047,7 @@ impl Jobs {
                         }
                         true
                     });
+                    if !blocked.is_empty() { self.daemons.release_all(); }
                     for id in blocked {
                         self.update(&mut state, &id, |e| {
                             e.record.state = "waiting_resources".into();
@@ -1229,6 +1228,18 @@ impl Jobs {
         };
         let mut args = apply_budget_args(&plan.args, &request.kind, &budget);
         args.push(format!("-Dsurefire.reportNameSuffix={id}"));
+        // mvnd uses most cores unless told otherwise, which would exceed the budget.
+        if plan.daemon && !has_threads_arg(&args) {
+            args.push("-T".into());
+            args.push(if request.kind == "test" && !budget.serial { budget.threads } else { 1 }.max(1).to_string());
+        }
+        let daemon = if plan.daemon && !args.iter().any(|arg| arg.starts_with("-Dmvnd.")) {
+            let daemon = self.daemons.take(crate::daemons::key(&plan.wrapper, &plan.environment), id)?;
+            args.push(daemon.argument());
+            Some(daemon)
+        } else {
+            None
+        };
         let quiet_maven = is_quiet_maven(&args);
         let payload = MavenRequest {
             executable: plan.wrapper.clone(),
@@ -1302,7 +1313,11 @@ impl Jobs {
             None
         };
         let _active_test_guard = ActiveTestGuard(test_counter.clone());
-        let result = runner.execute_finite(command, &plan.environment, cancel, test_counter);
+        let result = runner.execute_finite(command, &plan.environment, cancel, test_counter,
+            daemon.as_ref().map(|daemon| daemon.tree.clone()));
+        if let Some(daemon) = daemon {
+            if result.is_ok() { self.daemons.put(daemon); }
+        }
         {
             let mut state = self.state.lock().unwrap();
             self.update(&mut state, id, |entry| {
@@ -1625,6 +1640,7 @@ pub fn maven_child() -> i32 {
     }
     // Wait for Maven's own console shutdown instead of exiting the proxy first.
     unsafe {
+        crate::worker::keep_standard_handles_private();
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(control), 1);
     }
     match std::process::Command::new(request.executable)

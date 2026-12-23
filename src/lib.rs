@@ -1,4 +1,5 @@
 mod inventory;
+mod daemons;
 pub mod resources;
 mod job_signal;
 pub mod cli;

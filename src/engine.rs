@@ -316,8 +316,9 @@ impl Engine {
         env: &BTreeMap<String, String>,
         cancel: &Arc<AtomicBool>,
         active_test_jobs: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        shared: Option<Arc<ProcessTree>>,
     ) -> Result<FiniteOutcome> {
-        self.execute_internal(command, env, cancel, None, true, active_test_jobs)
+        self.execute_internal(command, env, cancel, None, shared, true, active_test_jobs)
     }
     pub fn status(&self) -> Status {
         self.state.lock().unwrap().clone()
@@ -689,7 +690,7 @@ impl Engine {
         cancel: &Arc<AtomicBool>,
         readiness: Option<&crate::readiness::Readiness>,
     ) -> Result<u32> {
-        self.execute_internal(command, env, cancel, readiness, false, None)
+        self.execute_internal(command, env, cancel, readiness, None, false, None)
             .map(|outcome| outcome.exit_code)
     }
     fn execute_internal(
@@ -698,6 +699,7 @@ impl Engine {
         env: &BTreeMap<String, String>,
         cancel: &Arc<AtomicBool>,
         readiness: Option<&crate::readiness::Readiness>,
+        shared: Option<Arc<ProcessTree>>,
         below_normal: bool,
         active_test_jobs: Option<Arc<std::sync::atomic::AtomicUsize>>,
     ) -> Result<FiniteOutcome> {
@@ -706,12 +708,22 @@ impl Engine {
             .parent()
             .unwrap()
             .join("soma-cli.exe");
-        let mut worker = NativeWorker::spawn(&exe, below_normal)?;
+        let tree = match &shared {
+            Some(tree) => tree.clone(),
+            None => Arc::new(ProcessTree::new(below_normal)?),
+        };
+        // A shared tree keeps counters and notifications from its previous jobs.
+        let mut before = crate::resources::TreeUsage::default();
+        if shared.is_some() {
+            tree.poll_abnormal_exit();
+            before.accounting(tree.job.0 as HANDLE);
+        }
+        let mut worker = NativeWorker::spawn(&exe, tree)?;
         let _health_lease = HealthLease(&self.health);
         if let Some(spec) = readiness {
             let operation_id = self.status().operation_id;
             *self.health.lock().unwrap() = Some(HealthTarget {
-                spec: spec.clone(), job: worker.job.0, operation_id,
+                spec: spec.clone(), job: worker.tree.job.0, operation_id,
             });
         }
         let launch = Launch {
@@ -830,7 +842,7 @@ impl Engine {
         let mut checking_ready = readiness.is_some();
         loop {
             let done = unsafe { WaitForSingleObject(worker.process.0 as HANDLE, 75) };
-            if worker.poll_abnormal_exit() {
+            if worker.tree.poll_abnormal_exit() {
                 abnormal_exit = true;
             }
             if done == WAIT_OBJECT_0 {
@@ -841,7 +853,7 @@ impl Engine {
                 return Err("Falló la espera del proceso".into());
             }
             if Instant::now() >= next_sample {
-                let current = usage.sample_memory(worker.job.0 as HANDLE);
+                let current = usage.sample_memory(worker.tree.job.0 as HANDLE);
                 self.ram_bytes.store(current.unwrap_or(0), Ordering::Relaxed);
                 next_sample = Instant::now() + Duration::from_secs(1);
             }
@@ -856,7 +868,7 @@ impl Engine {
                 if ready_target
                     .as_ref()
                     .unwrap()
-                    .probe(spec, worker.job.0 as HANDLE)
+                    .probe(spec, worker.tree.job.0 as HANDLE)
                 {
                     let mut state = self.state.lock().unwrap();
                     state.readiness = "ready".into();
@@ -882,9 +894,7 @@ impl Engine {
                 .map(|t| t.elapsed() >= Duration::from_secs(15))
                 .unwrap_or(false)
             {
-                unsafe {
-                    TerminateJobObject(worker.job.0 as HANDLE, 130);
-                }
+                worker.tree.terminate();
                 forced = true;
                 self.note("Se terminó el árbol propio después de 15 segundos");
                 break;
@@ -896,7 +906,7 @@ impl Engine {
             WaitForSingleObject(worker.process.0 as HANDLE, 2000);
             GetExitCodeProcess(worker.process.0 as HANDLE, &mut code);
         }
-        if worker.poll_abnormal_exit() {
+        if worker.tree.poll_abnormal_exit() {
             abnormal_exit = true;
         }
         docker_stop.store(true, Ordering::Relaxed);
@@ -909,9 +919,25 @@ impl Engine {
             usage.docker_samples = guard.1;
             usage.docker_shared = guard.2;
         }
-        usage.accounting(worker.job.0 as HANDLE);
+        usage.accounting(worker.tree.job.0 as HANDLE);
+        if shared.is_some() {
+            usage.since(&before);
+        }
         self.state.lock().unwrap().resource_usage.push(usage);
         drop(worker);
+        if let Some(tree) = &shared {
+            // Closing the last handle ends an exclusive tree. A shared one must earn
+            // its reuse, and must not keep the output pipes open.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut reusable = !forced && !abnormal_exit && !cancel.load(Ordering::SeqCst) && tree.holds_only_daemon();
+            while reusable && !readers.iter().all(|reader| reader.is_finished()) {
+                reusable = Instant::now() < deadline;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !reusable {
+                tree.terminate();
+            }
+        }
         for reader in readers {
             let _ = reader.join();
         }
@@ -1022,44 +1048,14 @@ impl Drop for Owned {
         }
     }
 }
-struct NativeWorker {
+/// A Win32 Job Object that ends every process inside it when its last handle closes.
+pub(crate) struct ProcessTree {
     job: Owned,
     completion_port: Option<Owned>,
-    process: Owned,
-    pid: u32,
-    input: File,
-    output: Option<File>,
-    error: Option<File>,
+    terminated: AtomicBool,
 }
-impl NativeWorker {
-    fn poll_abnormal_exit(&self) -> bool {
-        let Some(port) = &self.completion_port else {
-            return false;
-        };
-        let mut abnormal = false;
-        unsafe {
-            loop {
-                let mut msg = 0u32;
-                let mut key = 0usize;
-                let mut overlapped = std::ptr::null_mut();
-                if GetQueuedCompletionStatus(
-                    port.0 as HANDLE,
-                    &mut msg,
-                    &mut key,
-                    &mut overlapped,
-                    0,
-                ) == 0
-                {
-                    break;
-                }
-                if msg == JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS {
-                    abnormal = true;
-                }
-            }
-        }
-        abnormal
-    }
-    fn spawn(exe: &Path, below_normal: bool) -> Result<Self> {
+impl ProcessTree {
+    pub(crate) fn new(below_normal: bool) -> Result<Self> {
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
@@ -1102,6 +1098,71 @@ impl NativeWorker {
             } else {
                 None
             };
+            Ok(Self { job, completion_port, terminated: AtomicBool::new(false) })
+        }
+    }
+    pub(crate) fn terminate(&self) {
+        self.terminated.store(true, Ordering::SeqCst);
+        unsafe { TerminateJobObject(self.job.0 as HANDLE, 130); }
+    }
+    /// True when the only survivors are one `java.exe` and its console host. A
+    /// forked JVM or any other leftover makes the tree unfit for another job.
+    pub(crate) fn holds_only_daemon(&self) -> bool {
+        // Windows may still list processes for a moment after terminating them.
+        if self.terminated.load(Ordering::SeqCst) { return false; }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let names = crate::resources::process_names(self.job.0 as HANDLE);
+            if let Some(names) = &names {
+                let java = names.iter().filter(|name| *name == "java.exe").count();
+                if java == 0 { return false; }
+                if java == 1 && names.iter().all(|name| name == "java.exe" || name == "conhost.exe") {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline { return false; }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    fn poll_abnormal_exit(&self) -> bool {
+        let Some(port) = &self.completion_port else {
+            return false;
+        };
+        let mut abnormal = false;
+        unsafe {
+            loop {
+                let mut msg = 0u32;
+                let mut key = 0usize;
+                let mut overlapped = std::ptr::null_mut();
+                if GetQueuedCompletionStatus(
+                    port.0 as HANDLE,
+                    &mut msg,
+                    &mut key,
+                    &mut overlapped,
+                    0,
+                ) == 0
+                {
+                    break;
+                }
+                if msg == JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS {
+                    abnormal = true;
+                }
+            }
+        }
+        abnormal
+    }
+}
+struct NativeWorker {
+    tree: Arc<ProcessTree>,
+    process: Owned,
+    pid: u32,
+    input: File,
+    output: Option<File>,
+    error: Option<File>,
+}
+impl NativeWorker {
+    fn spawn(exe: &Path, tree: Arc<ProcessTree>) -> Result<Self> {
+        unsafe {
             let (input_read, input_write) = pipe()?;
             let (output_read, output_write) = pipe()?;
             let (error_read, error_write) = pipe()?;
@@ -1169,7 +1230,7 @@ impl NativeWorker {
             }
             let process_handle = Owned(process.hProcess as isize);
             let thread = Owned(process.hThread as isize);
-            if AssignProcessToJobObject(job.0 as HANDLE, process.hProcess) == 0 {
+            if AssignProcessToJobObject(tree.job.0 as HANDLE, process.hProcess) == 0 {
                 TerminateProcess(process.hProcess, 125);
                 return Err("No se pudo asignar el proceso al Job Object".into());
             }
@@ -1180,8 +1241,7 @@ impl NativeWorker {
             drop(output_write);
             drop(error_write);
             Ok(Self {
-                job,
-                completion_port,
+                tree,
                 process: process_handle,
                 pid: process.dwProcessId,
                 input: input_write,

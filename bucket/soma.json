@@ -1,12 +1,12 @@
 {
-  "version": "0.9.3",
+  "version": "0.10.0",
   "description": "Lightweight native Windows runner with an optional JSON CLI",
   "homepage": "https://github.com/MatiasFrangolini/soma",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/MatiasFrangolini/soma/releases/download/v0.9.3/Soma-0.9.3-windows-x64.zip",
-      "hash": "a5e271f12bf0f07b103e3444a6e7d1557b3c0bc8a046ba09d55285ea3ef18689"
+      "hash": "44d3d79acf1bef97ecbac25477b675b0ae4276d55cef76cad397f57b6f84cc43",
+      "url": "https://github.com/MatiasFrangolini/soma/releases/download/v0.10.0/Soma-0.10.0-windows-x64.zip"
     }
   },
   "bin": [

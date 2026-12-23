@@ -556,11 +556,9 @@ impl Store {
             };
             let pom = dir.join(module).join("pom.xml");
             let xml = fs::read_to_string(pom).map_err(|e| e.to_string())?;
-            let own = xml.split("</parent>").nth(1).unwrap_or(&xml);
-            let artifact = xml_value(own, "artifactId").unwrap_or(name.clone());
-            let ver = xml_value(own, "version")
-                .or_else(|| xml_value(&xml, "version"))
-                .unwrap_or("0.0.1-SNAPSHOT".into());
+            let (artifact, ver) = maven_coordinates(&xml)?;
+            let artifact = artifact.unwrap_or(name.clone());
+            let ver = ver.unwrap_or_else(|| "0.0.1-SNAPSHOT".into());
             let jar = if module.is_empty() {
                 format!("target/{artifact}-{ver}.jar")
             } else {
@@ -663,13 +661,107 @@ pub(crate) fn plain(path: PathBuf) -> PathBuf {
         path
     }
 }
-fn xml_value(xml: &str, key: &str) -> Option<String> {
-    xml.split(&format!("<{key}>"))
-        .nth(1)?
-        .split(&format!("</{key}>"))
-        .next()
-        .map(str::to_owned)
+// Only project/version is inherited. Dependencies and plugins have their own coordinates.
+fn maven_coordinates(xml: &str) -> Result<(Option<String>, Option<String>)> {
+    use quick_xml::{events::Event, Reader};
+
+    let mut reader = Reader::from_str(xml);
+    let mut path = Vec::<String>::new();
+    let (mut artifact, mut version, mut inherited) = (String::new(), String::new(), String::new());
+    loop {
+        let event = reader.read_event().map_err(|_| "POM XML inválido")?;
+        let value: &str = match &event {
+            Event::Start(tag) => {
+                path.push(tag.local_name().as_ref().to_owned());
+                continue;
+            }
+            Event::End(_) => {
+                path.pop();
+                continue;
+            }
+            Event::Text(text) => text.as_ref(),
+            Event::CData(text) => text.as_ref(),
+            Event::DocType(_) => return Err("El POM no admite DTD".into()),
+            Event::Eof if path.is_empty() => break,
+            Event::Eof => return Err("POM XML incompleto".into()),
+            _ => continue,
+        };
+        match path.as_slice() {
+            [root, key] if root == "project" && key == "artifactId" => artifact.push_str(value),
+            [root, key] if root == "project" && key == "version" => version.push_str(value),
+            [root, parent, key] if root == "project" && parent == "parent" && key == "version" => {
+                inherited.push_str(value);
+            }
+            _ => {}
+        }
+    }
+    let nonempty = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_owned());
+    Ok((
+        nonempty(&artifact),
+        nonempty(&version).or_else(|| nonempty(&inherited)),
+    ))
 }
+
+#[cfg(test)]
+mod maven_tests {
+    use super::maven_coordinates;
+
+    #[test]
+    fn coordinates_before_parent_and_inherited_version_ignore_dependencies() {
+        let pom = r#"<project xmlns="http://maven.apache.org/POM/4.0.0">
+            <!-- <artifactId>stale</artifactId> -->
+            <artifactId> application </artifactId>
+            <parent><artifactId>root</artifactId><version>1.2.3</version></parent>
+            <dependencies><dependency>
+                <artifactId>commons</artifactId><version>9.9.9</version>
+            </dependency></dependencies>
+        </project>"#;
+        assert_eq!(
+            maven_coordinates(pom).unwrap(),
+            (Some("application".into()), Some("1.2.3".into()))
+        );
+    }
+
+    #[test]
+    fn dependency_version_does_not_mask_parent_version() {
+        let pom = r#"<project>
+            <parent><artifactId>root</artifactId><version>1</version></parent>
+            <artifactId>service</artifactId>
+            <dependencies><dependency><version>2</version></dependency></dependencies>
+        </project>"#;
+        assert_eq!(
+            maven_coordinates(pom).unwrap(),
+            (Some("service".into()), Some("1".into()))
+        );
+    }
+
+    #[test]
+    fn explicit_version_wins_regardless_of_order() {
+        let pom = r#"<project>
+            <parent><version>1</version></parent>
+            <build><plugins><plugin><artifactId>plugin</artifactId><version>2</version></plugin></plugins></build>
+            <artifactId>service</artifactId><version> 3-SNAPSHOT </version>
+        </project>"#;
+        assert_eq!(
+            maven_coordinates(pom).unwrap(),
+            (Some("service".into()), Some("3-SNAPSHOT".into()))
+        );
+    }
+
+    #[test]
+    fn nested_values_do_not_replace_missing_coordinates() {
+        let pom = "<project><parent><artifactId>root</artifactId></parent><properties><version>4</version></properties></project>";
+        assert_eq!(maven_coordinates(pom).unwrap(), (None, None));
+    }
+
+    #[test]
+    fn malformed_pom_is_rejected() {
+        assert!(maven_coordinates("<project><version>2</project>").is_err());
+        assert!(maven_coordinates("<project><artifactId>service").is_err());
+        assert!(maven_coordinates("<!DOCTYPE project><project/>").is_err());
+    }
+}
+
 pub fn resolve(p: &Project, path: &str) -> PathBuf {
     let v = PathBuf::from(path);
     if v.is_absolute() {

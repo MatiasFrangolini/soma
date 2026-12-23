@@ -11,7 +11,7 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -250,6 +250,7 @@ pub struct Engine {
     pub logs: Arc<Mutex<LogBook>>,
     cancel: Mutex<Option<Arc<AtomicBool>>>,
     health: Mutex<Option<HealthTarget>>,
+    ram_bytes: AtomicU64,
 }
 struct HealthTarget {
     spec: crate::readiness::Readiness,
@@ -294,6 +295,7 @@ impl Engine {
             state: Mutex::new(Status::default()),
             cancel: Mutex::new(None),
             health: Mutex::new(None),
+            ram_bytes: AtomicU64::new(0),
         })
     }
     pub(crate) fn finite(store: Store) -> Arc<Self> {
@@ -301,7 +303,12 @@ impl Engine {
         logs.visible_limit = 64 * 1024;
         logs.segment_limit = 1024 * 1024;
         Arc::new(Self { logs: Arc::new(Mutex::new(logs)), store,
-            state: Mutex::new(Status::default()), cancel: Mutex::new(None), health: Mutex::new(None) })
+            state: Mutex::new(Status::default()), cancel: Mutex::new(None), health: Mutex::new(None),
+            ram_bytes: AtomicU64::new(0) })
+    }
+    /// RAM the running process tree holds now; 0 when idle or unknown.
+    pub(crate) fn ram_bytes(&self) -> u64 {
+        self.ram_bytes.load(Ordering::Relaxed)
     }
     pub(crate) fn execute_finite(
         &self,
@@ -834,7 +841,8 @@ impl Engine {
                 return Err("Falló la espera del proceso".into());
             }
             if Instant::now() >= next_sample {
-                usage.sample_memory(worker.job.0 as HANDLE);
+                let current = usage.sample_memory(worker.job.0 as HANDLE);
+                self.ram_bytes.store(current.unwrap_or(0), Ordering::Relaxed);
                 next_sample = Instant::now() + Duration::from_secs(1);
             }
             if cancel.load(Ordering::SeqCst) && stop_at.is_none() {
@@ -882,6 +890,7 @@ impl Engine {
                 break;
             }
         }
+        self.ram_bytes.store(0, Ordering::Relaxed);
         let mut code = 1;
         unsafe {
             WaitForSingleObject(worker.process.0 as HANDLE, 2000);

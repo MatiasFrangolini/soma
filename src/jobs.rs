@@ -987,10 +987,13 @@ impl Jobs {
     fn allocation(state: &State, plan: &Plan, request: &Request,
         host: &crate::resources::HostResources, idle: u32) -> Option<crate::resources::ResourceBudget> {
         let active_cores = state.active_allocated_cores.values().copied().fold(0u32, u32::saturating_add);
-        let active_reserved_ram_mb: u64 = state
+        let active_reserved_ram_mb = state
             .active_allocated_ram_mb
-            .values()
-            .copied()
+            .iter()
+            .map(|(id, &claim)| {
+                let runner = state.entries.get(id).and_then(|entry| entry.runner.as_ref());
+                crate::resources::pending_claim_mb(claim, runner.map_or(0, |r| r.ram_bytes()))
+            })
             .fold(0u64, u64::saturating_add);
         let historical_ram_per_fork_mb = if request.kind == "test" {
             Self::historical_ram_per_fork_mb(state, &plan.project.id)

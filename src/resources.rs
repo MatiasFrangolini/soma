@@ -193,6 +193,12 @@ impl ResourceBudget {
     }
 }
 
+// Free RAM already excludes what a running job holds, so reserve only the rest
+// of its claim. Unknown usage (0) keeps the whole claim reserved.
+pub(crate) fn pending_claim_mb(claim_mb: u64, used_bytes: u64) -> u64 {
+    claim_mb.saturating_sub(used_bytes / (1024 * 1024))
+}
+
 fn budget_for(input: &BudgetInput, idle: u32) -> ResourceBudget {
     let free_cores = input.host.logical_cores.saturating_sub(input.active_cores).max(1);
     let effective_reserve = if input.host.total_ram_mb > 0 && input.host.total_ram_mb < 8192 {
@@ -423,7 +429,8 @@ struct Pids {
 }
 
 impl TreeUsage {
-    pub(crate) fn sample_memory(&mut self, job: HANDLE) {
+    /// Updates the peak and returns the current private working set.
+    pub(crate) fn sample_memory(&mut self, job: HANDLE) -> Option<u64> {
         let mut pids = Pids {
             assigned: 0,
             count: 0,
@@ -433,7 +440,7 @@ impl TreeUsage {
             || pids.count == 0
             || pids.count != pids.assigned
         {
-            return;
+            return None;
         }
         let mut private = 0;
         for &pid in &pids.ids[..pids.count as usize] {
@@ -441,7 +448,7 @@ impl TreeUsage {
                 let process =
                     OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid as u32);
                 if process.is_null() {
-                    return;
+                    return None;
                 }
                 let mut info = PROCESS_MEMORY_COUNTERS_EX2::default();
                 info.cb = std::mem::size_of_val(&info) as u32;
@@ -451,7 +458,7 @@ impl TreeUsage {
                     && K32GetProcessMemoryInfo(process, &mut info as *mut _ as _, info.cb) != 0;
                 CloseHandle(process);
                 if !ok {
-                    return;
+                    return None;
                 }
                 private += info.PrivateWorkingSetSize as u64;
             }
@@ -459,6 +466,7 @@ impl TreeUsage {
         self.working_set_samples += 1;
         self.sampled_peak_private_working_set_bytes =
             Some(private.max(self.sampled_peak_private_working_set_bytes.unwrap_or(0)));
+        Some(private)
     }
 
     pub(crate) fn accounting(&mut self, job: HANDLE) {
@@ -516,6 +524,30 @@ mod tests {
         input.active_reserved_ram_mb = 0;
         input.host.free_ram_mb = 0;
         assert!(admit(&input, 0).is_some());
+    }
+
+    #[test]
+    fn running_job_ram_is_charged_once() {
+        const MIB: u64 = 1024 * 1024;
+        // 9000 MiB free before the first job, which claims 3000. Reserve 3000, second job needs 3000.
+        let second = |used: u64| {
+            admit(&BudgetInput {
+                kind: "test".into(),
+                host: HostResources { total_ram_mb: 32768, free_ram_mb: 9000 - used, logical_cores: 12 },
+                active_cores: 1, active_reserved_ram_mb: pending_claim_mb(3000, used * MIB),
+                reserve_ram_mb: 3000, historical_ram_per_fork_mb: Some(3000),
+                parallel_safe: None, max_forks: None, module_count: 1,
+                explicit_threads: None, explicit_forks: None, serial: false,
+            }, 11).is_some()
+        };
+        // It fits exactly, however much of its claim the first job has touched.
+        for used in [0, 1, 2000, 3000] {
+            assert!(second(used), "first job holds {used} MiB");
+        }
+        // Beyond its claim, only the real usage counts.
+        assert!(!second(3001));
+        assert_eq!(pending_claim_mb(3000, 0), 3000);
+        assert_eq!(pending_claim_mb(3000, 4000 * MIB), 0);
     }
 
     #[test]

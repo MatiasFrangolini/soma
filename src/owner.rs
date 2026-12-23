@@ -72,7 +72,7 @@ pub fn run() {
                 // only on an explicit show / manual GUI launch.
                 crate::ui::run(engine.clone(), jobs.clone(), control.clone());
                 break "window_exit";
-            } else if engine.status().busy() || jobs.busy() {
+            } else if engine.status().busy() || jobs.busy() || jobs.has_warm_daemon() {
                 state.last_busy = Instant::now();
             } else if state.last_busy.elapsed() >= Duration::from_secs(2) {
                 // Keep the live result available if disk storage failed. Retry

@@ -14,7 +14,8 @@ use windows_sys::Win32::{
     Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT},
     System::Console::{
         GenerateConsoleCtrlEvent, GetStdHandle, SetConsoleCP, SetConsoleCtrlHandler,
-        SetConsoleOutputCP, CTRL_C_EVENT, STD_INPUT_HANDLE,
+        SetConsoleOutputCP, CTRL_C_EVENT, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE,
     },
 };
 
@@ -30,12 +31,20 @@ unsafe extern "system" fn control_handler(event: u32) -> i32 {
         0
     }
 }
+/// Children receive their own duplicates of these handles. Leaving the originals
+/// inheritable would let a long-lived grandchild, such as a Maven daemon, hold the
+/// output pipes open after the job ends.
+pub(crate) unsafe fn keep_standard_handles_private() {
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        SetHandleInformation(GetStdHandle(id), HANDLE_FLAG_INHERIT, 0);
+    }
+}
 pub fn run() -> i32 {
     unsafe {
         SetConsoleCP(65001);
         SetConsoleOutputCP(65001);
         SetConsoleCtrlHandler(Some(control_handler), 1);
-        SetHandleInformation(GetStdHandle(STD_INPUT_HANDLE), HANDLE_FLAG_INHERIT, 0);
+        keep_standard_handles_private();
     }
     let mut input = io::stdin().lock();
     let mut first = String::new();

@@ -428,7 +428,37 @@ struct Pids {
     ids: [usize; 256],
 }
 
+/// Lowercase image names of every process in the job, or `None` if it changed meanwhile.
+pub(crate) fn process_names(job: HANDLE) -> Option<Vec<String>> {
+    use windows_sys::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut pids = Pids { assigned: 0, count: 0, ids: [0; 256] };
+    if !query(job, JobObjectBasicProcessIdList, &mut pids) || pids.count != pids.assigned {
+        return None;
+    }
+    pids.ids[..pids.count as usize].iter().map(|&pid| unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        if process.is_null() {
+            return None;
+        }
+        let mut path = [0u16; 1024];
+        let mut length = path.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) != 0;
+        CloseHandle(process);
+        ok.then(|| String::from_utf16_lossy(&path[..length as usize]).rsplit('\\').next().unwrap_or_default().to_lowercase())
+    }).collect()
+}
+
 impl TreeUsage {
+    /// Leaves only what this job consumed in a tree that already ran others.
+    /// Windows cannot reset a Job Object's peak, so a reused tree reports none.
+    pub(crate) fn since(&mut self, before: &Self) {
+        let minus = |now: Option<u64>, then: Option<u64>| now.map(|value| value.saturating_sub(then.unwrap_or(0)));
+        self.cpu_ms = minus(self.cpu_ms, before.cpu_ms);
+        self.read_bytes = minus(self.read_bytes, before.read_bytes);
+        if before.peak_commit_bytes.is_some_and(|peak| peak > 0) {
+            self.peak_commit_bytes = None;
+        }
+    }
     /// Updates the peak and returns the current private working set.
     pub(crate) fn sample_memory(&mut self, job: HANDLE) -> Option<u64> {
         let mut pids = Pids {

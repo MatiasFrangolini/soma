@@ -13,7 +13,7 @@ $env:PATH="$bin;$env:PATH"
 $env:USERPROFILE=$Workspace
 $env:MVND_HOME=$Workspace
 foreach($key in 'MVND_PROPERTIES_PATH','MVND_OPTS','MAVEN_OPTS','MAVEN_ARGS','JAVA_TOOL_OPTIONS','JDK_JAVA_OPTIONS'){
-    [Environment]::SetEnvironmentVariable($key,$null,'Process')
+    Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
 }
 $mvn=New-Item -ItemType Directory -Path (Join-Path $Workspace '.mvn')
 function Assert([bool]$Condition,[string]$Description){if(-not $Condition){throw "FAIL: $Description"};Write-Output "PASS: $Description"}

@@ -10,6 +10,12 @@ $bin=Join-Path $Workspace 'bin'
 New-Item -ItemType Directory -Path $data,$fixture,$bin -Force|Out-Null
 $env:SOMA_HOME=$data
 $env:PATH="$bin;$env:PATH"
+$env:USERPROFILE=$Workspace
+$env:MVND_HOME=$Workspace
+foreach($key in 'MVND_PROPERTIES_PATH','MVND_OPTS','MAVEN_OPTS','MAVEN_ARGS','JAVA_TOOL_OPTIONS','JDK_JAVA_OPTIONS'){
+    [Environment]::SetEnvironmentVariable($key,$null,'Process')
+}
+$mvn=New-Item -ItemType Directory -Path (Join-Path $Workspace '.mvn')
 function Assert([bool]$Condition,[string]$Description){if(-not $Condition){throw "FAIL: $Description"};Write-Output "PASS: $Description"}
 function Call([string[]]$Arguments){
     $raw=& $cli @Arguments
@@ -75,10 +81,9 @@ try{
 
     $fail=Run 'fail'
     Assert ($fail.State -eq 'failed' -and (Run 'fail').Daemon -eq $fail.Daemon) 'A failed build keeps the daemon for the next attempt'
-    New-Item -ItemType Directory -Path (Join-Path $fixture '.mvn') | Out-Null
-    Set-Content (Join-Path $fixture '.mvn/mvnd.properties') 'mvnd.maxLostKeepAlive = 200'
+    Set-Content (Join-Path $mvn.FullName 'mvnd.properties') 'mvnd.maxLostKeepAlive = 600'
     $serial=Run 'pass' @('--serial') 'test'
-    Assert ($serial.State -eq 'completed' -and $serial.Args -notmatch 'mvnd\.maxLostKeepAlive' -and $serial.Args -match 'mvnd\.daemonStorage') 'Project heartbeat settings take precedence without losing daemon isolation'
+    Assert ($serial.State -eq 'completed' -and $serial.Args -notmatch 'mvnd\.maxLostKeepAlive' -and $serial.Args -match 'mvnd\.daemonStorage') 'A registered submodule inherits the reactor heartbeat without losing daemon isolation'
     Assert ($serial.Args -match '(^| )-T 1( |$)') '--serial limits mvnd to one thread'
 
     $leak=Run 'leak'

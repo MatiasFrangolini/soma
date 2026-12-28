@@ -1780,9 +1780,11 @@ fn custom_heartbeat(args: &[String], env: &BTreeMap<String, String>, dir: &Path,
     }
     // CLI properties take precedence over mvnd's project, user and installation defaults.
     let home = env.get("MVND_HOME").map(Path::new).or_else(|| mvnd.parent()?.parent());
+    // mvnd walks up from a registered submodule to the nearest .mvn directory.
+    let reactor = dir.ancestors().find(|p| p.join(".mvn").is_dir()).unwrap_or(dir);
     [
-        Some(dir.join(".mvn/mvnd.properties")),
-        Some(dir.join(".mvn/maven.config")),
+        Some(reactor.join(".mvn/mvnd.properties")),
+        Some(reactor.join(".mvn/maven.config")),
         env.get("USERPROFILE").map(|p| Path::new(p).join(".m2/mvnd.properties")),
         home.map(|p| p.join("conf/mvnd.properties")),
     ].into_iter().flatten().any(|path| match fs::read_to_string(path) {

@@ -1,0 +1,19 @@
+{
+  "id": "jvm-compact",
+  "name": "JVM compacta",
+  "jvm_args": [
+    "-XX:+TieredCompilation",
+    "-XX:TieredStopAtLevel=1",
+    "-XX:ReservedCodeCacheSize=96m",
+    "-XX:+UseStringDeduplication",
+    "-XX:SoftRefLRUPolicyMSPerMB=100",
+    "-Xmx640m",
+    "-Xms32m",
+    "-XX:MinHeapFreeRatio=5",
+    "-XX:MaxHeapFreeRatio=10",
+    "-XX:ActiveProcessorCount=2",
+    "-XX:+UseG1GC",
+    "-XX:G1PeriodicGCInterval=10000",
+    "-XX:+UseCompactObjectHeaders"
+  ]
+}

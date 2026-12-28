@@ -98,7 +98,7 @@ try {
     Assert ($pathRun.status.state -eq 'exited' -and $pathLogs.Contains('MAX_HEAP=805306368')) 'Without JAVA_HOME the packaged application builds and executes Java from the users PATH'
     $javaProject.configs=@($javaProject.configs|Where-Object id -eq 'local')
     $javaProject.configs[0].name='My existing Java configuration'
-    $javaProject.configs[0].run.jvm_args=@('-Xmx128m','-Dportability.fixture=kept')
+    $javaProject.configs[0].run.jvm_args=@('-Xmx128m','-XX:ActiveProcessorCount=4','-Dportability.fixture=kept')
     $mavenSettings|Add-Member -NotePropertyName job_adapter -NotePropertyValue @{executable='cmd.exe';args=@('/d','/c','exit','0')}
     $mavenSettings|ConvertTo-Json -Depth 20|Set-Content -LiteralPath (Join-Path $mavenData 'projects.json')
     $original=$javaProject.configs[0]|ConvertTo-Json -Depth 12 -Compress
@@ -116,11 +116,18 @@ try {
     $optimized=Invoke-SomaCli $second @('run','--project',$mavenProject.project,'--config','jvm-optimized','--wait','--data-dir',$mavenData)
     $output=(Invoke-SomaCli $second @('logs','--data-dir',$mavenData)).text
     Assert ($optimized.status.state -eq 'exited' -and $output.Contains('-Xms64m') -and $output.Contains('-Xmx768m') -and $output.Contains('-XX:+UseG1GC') -and $output.Contains('-Dportability.fixture=kept') -and $output.Contains('-Dportability.user.custom=retained') -and -not $output.Contains('-Xmx128m') -and $output.Contains('MAX_HEAP=805306368')) 'The installed optimized configuration runs a real Java 21 JAR with the expected heap, collector and preserved application JVM arguments'
+    $compact=Invoke-SomaCli $second @('apply-preset','--project',$mavenProject.project,'--preset','jvm-compact','--from-config','local','--data-dir',$mavenData)
+    $shipped=Get-Content -LiteralPath (Join-Path $two 'presets/jvm-compact.json') -Raw|ConvertFrom-Json
+    $embedded=(Invoke-SomaCli $second @('presets')).presets|Where-Object id -eq 'jvm-compact'
+    Assert ($compact.added -and $shipped.id -eq $embedded.id -and ($shipped.jvm_args -join '|') -eq ($embedded.jvm_args -join '|')) 'The compact preset is opt-in and matches its packaged flags'
+    $ran=Invoke-SomaCli $second @('run','--project',$mavenProject.project,'--config','jvm-compact','--wait','--data-dir',$mavenData)
+    $log=(((Invoke-SomaCli $second @('logs','--data-dir',$mavenData)).text -split "\n")|Where-Object {$_ -match 'VM_ARGS='}|Select-Object -Last 1)
+    Assert ($ran.status.state -eq 'exited' -and $log.Contains('-XX:ActiveProcessorCount=2') -and $log.Contains('-Dportability.fixture=kept') -and -not $log.Contains('-XX:ActiveProcessorCount=4')) 'Compact runs a real JAR with the new CPU budget and the original application arguments'
 }finally{$null=Invoke-SomaCli $second @('close','--data-dir',$mavenData);$null=Invoke-SomaCli $second @('close','--data-dir',$pathData)}
 $archive=[IO.Compression.ZipFile]::OpenRead($Package)
 try{
     $names=@($archive.Entries|Where-Object {$_.Name -ne ''}|ForEach-Object {$_.FullName.Replace('\','/')}|Sort-Object)
-    $allowed=@('AGENTS.md','CLI.md','LICENSE','README.md','PORTABILITY.md','Soma.exe','Update-Soma.ps1','build-info.json','soma-cli.exe','presets/jvm-optimized.json')|Sort-Object
+    $allowed=@('AGENTS.md','CLI.md','LICENSE','README.md','PORTABILITY.md','Soma.exe','Update-Soma.ps1','build-info.json','soma-cli.exe','presets/jvm-optimized.json','presets/jvm-compact.json')|Sort-Object
     Assert (($names -join '|') -eq ($allowed -join '|')) 'Public ZIP contains exactly the declared files and no private configuration or logs'
     $entry=$archive.GetEntry('build-info.json');$reader=[IO.StreamReader]::new($entry.Open())
     try{$info=$reader.ReadToEnd()|ConvertFrom-Json}finally{$reader.Dispose()}

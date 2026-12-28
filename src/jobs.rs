@@ -1235,6 +1235,11 @@ impl Jobs {
         }
         let daemon = if plan.daemon && !args.iter().any(|arg| arg.starts_with("-Dmvnd.")) {
             let daemon = self.daemons.take(crate::daemons::key(&plan.wrapper, &plan.environment), id)?;
+            // At mvnd's 100 ms heartbeat, a busy JVM can miss the default 3 s
+            // deadline. Allow 15 s without retrying a potentially mutating build.
+            if !custom_heartbeat(&args, &plan.environment, &plan.project.directory, Path::new(&plan.wrapper)) {
+                args.push("-Dmvnd.maxLostKeepAlive=150".into());
+            }
             args.push(daemon.argument());
             Some(daemon)
         } else {
@@ -1763,6 +1768,28 @@ fn has_reuse_forks_arg(args: &[String]) -> bool {
         i += 1;
     }
     false
+}
+
+fn custom_heartbeat(args: &[String], env: &BTreeMap<String, String>, dir: &Path, mvnd: &Path) -> bool {
+    let configured = |s: &str| s.contains("mvnd.maxLostKeepAlive") || s.contains("mvnd.keepAlive");
+    if args.iter().any(|s| configured(s)) || env.contains_key("MVND_PROPERTIES_PATH")
+        || ["MVND_OPTS", "MAVEN_OPTS", "MAVEN_ARGS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"]
+            .iter().any(|key| env.get(*key).is_some_and(|s| configured(s)))
+    {
+        return true;
+    }
+    // CLI properties take precedence over mvnd's project, user and installation defaults.
+    let home = env.get("MVND_HOME").map(Path::new).or_else(|| mvnd.parent()?.parent());
+    [
+        Some(dir.join(".mvn/mvnd.properties")),
+        Some(dir.join(".mvn/maven.config")),
+        env.get("USERPROFILE").map(|p| Path::new(p).join(".m2/mvnd.properties")),
+        home.map(|p| p.join("conf/mvnd.properties")),
+    ].into_iter().flatten().any(|path| match fs::read_to_string(path) {
+        Ok(text) => text.lines().map(str::trim_start)
+            .any(|line| !line.starts_with(['#', '!']) && configured(line)),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    })
 }
 
 fn has_fork_count_arg(args: &[String]) -> bool {

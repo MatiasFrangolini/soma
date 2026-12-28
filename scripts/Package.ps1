@@ -14,6 +14,7 @@ foreach($name in @('README.md','CLI.md','AGENTS.md','LICENSE')){Copy-Item -Liter
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Update-Soma.ps1') -Destination (Join-Path $stage 'Update-Soma.ps1')
 New-Item -ItemType Directory -Path (Join-Path $stage 'presets')|Out-Null
 Copy-Item -LiteralPath (Join-Path $root 'presets/jvm-optimized.json') -Destination (Join-Path $stage 'presets/jvm-optimized.json')
+Copy-Item -LiteralPath (Join-Path $root 'presets/jvm-compact.json') -Destination (Join-Path $stage 'presets/jvm-compact.json')
 Copy-Item -LiteralPath (Join-Path $root 'docs/portability.md') -Destination (Join-Path $stage 'PORTABILITY.md')
 $files=@(foreach($name in @('Soma.exe','soma-cli.exe')){$path=Join-Path $stage $name;[ordered]@{name=$name;sha256=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()}})
 @{version=$version;architecture='x64';files=$files}|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $stage 'build-info.json') -Encoding utf8NoBOM

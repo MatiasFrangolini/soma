@@ -154,6 +154,11 @@ impl JavaPreset {
         serde_json::from_str(include_str!("../presets/jvm-optimized.json"))
             .map_err(|e| format!("Preset JVM integrado inválido: {e}"))
     }
+    pub fn all() -> Result<[Self; 2]> {
+        let compact = serde_json::from_str(include_str!("../presets/jvm-compact.json"))
+            .map_err(|e| format!("Preset JVM integrado inválido: {e}"))?;
+        Ok([Self::optimized()?, compact])
+    }
     fn configure(&self, mut source: Config) -> Result<Config> {
         let RunSpec::JavaJar { jvm_args, cds, .. } = &mut source.run else {
             return Err("El preset JVM requiere una configuración java_jar".into());
@@ -161,6 +166,10 @@ impl JavaPreset {
         source.id = self.id.clone();
         source.name = self.name.clone();
         *cds = true;
+        if self.id == "jvm-compact" {
+            jvm_args.retain(|arg| !["-XX:ActiveProcessorCount=", "-XX:+UseCompactObjectHeaders", "-XX:-UseCompactObjectHeaders"]
+                .iter().any(|prefix| arg.starts_with(prefix)));
+        }
         jvm_args.retain(|arg| ![
             "-Xms", "-Xmx", "-XX:InitialHeapSize=", "-XX:MaxHeapSize=", "-XX:MinHeapSize=",
             "-XX:MinHeapFreeRatio=", "-XX:MaxHeapFreeRatio=", "-XX:G1PeriodicGCInterval=",
@@ -363,8 +372,8 @@ impl Store {
     }
     pub fn apply_preset(&self, project: &str, preset: &str, from: Option<&str>) -> Result<bool> {
         let _guard = SettingsLock::acquire(&self.path())?;
-        let preset_config = JavaPreset::optimized()?;
-        if preset != preset_config.id { return Err("Preset no encontrado; usá presets".into()); }
+        let mut preset_config = JavaPreset::all()?.into_iter().find(|p| p.id == preset)
+            .ok_or("Preset no encontrado; usá presets")?;
         let mut settings = self.load()?;
         let project = settings.projects.iter_mut().find(|p| p.id == project)
             .ok_or("Proyecto no encontrado")?;
@@ -373,6 +382,13 @@ impl Store {
             Some(id) => c.id == id,
             None => matches!(c.run, RunSpec::JavaJar { .. }),
         }).ok_or("No se encontró la configuración Java de origen")?.clone();
+        // Compact headers require HotSpot 25 without experimental flags. A PATH-only
+        // installation can resolve to another JDK when the profile is launched.
+        if preset == "jvm-compact" && !source.jdk.as_deref()
+            .and_then(|jdk| jdk_major_version(&resolve(project, jdk))).is_some_and(|v| v >= 25)
+        {
+            preset_config.jvm_args.retain(|a| a != "-XX:+UseCompactObjectHeaders");
+        }
         project.configs.push(preset_config.configure(source)?);
         self.save(&settings)?;
         Ok(true)
@@ -842,6 +858,32 @@ pub fn branch(dir: &Path) -> String {
     }
     "Sin Git / no disponible".into()
 }
+
+// A job fingerprints the checkout three times. Resolve both names with one Git
+// process, preserving the newline previously hashed from "rev-parse HEAD".
+fn revision(dir: &Path) -> (String, Option<String>) {
+    use std::os::windows::process::CommandExt;
+    if let Ok(out) = std::process::Command::new("git")
+        .arg("-C").arg(dir)
+        .args(["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
+        .creation_flags(0x08000000)
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some((sha, reference)) = text.split_once('\n') {
+                let name = match reference.trim() {
+                    "HEAD" => "HEAD detached".into(),
+                    name => name.strip_prefix("refs/heads/").map(str::to_owned)
+                        .unwrap_or_else(|| branch(dir)),
+                };
+                return (name, Some(format!("{sha}\n")));
+            }
+        }
+    }
+    // A repository without a first commit still has a branch name.
+    (branch(dir), None)
+}
 pub(crate) fn ignored(path: &Path, c: &Config, root: &Path) -> bool {
     ignored_relative(path.strip_prefix(root).unwrap_or(path), &c.input_excludes)
 }
@@ -982,20 +1024,12 @@ pub(crate) fn fingerprint_observed(p: &Project, c: &Config, env: &BTreeMap<Strin
     for attempt in 0..2 {
         let mut h = prefix.clone();
         let clock = std::time::Instant::now();
-        let branch = branch(&p.directory);
+        let (branch, raw_head) = revision(&p.directory);
         h.update(&branch);
-        let mut head = None;
-        use std::os::windows::process::CommandExt;
-        if let Ok(o) = std::process::Command::new("git")
-            .args(["-C", &p.directory.to_string_lossy(), "rev-parse", "HEAD"])
-            .creation_flags(0x08000000)
-            .output()
-        {
-            if o.status.success() {
-                head = Some(String::from_utf8_lossy(&o.stdout).trim().to_owned());
-                h.update(o.stdout);
-            }
-        }
+        let head = raw_head.map(|raw| {
+            h.update(&raw);
+            raw.trim().to_owned()
+        });
         observed.git_ms += clock.elapsed().as_millis() as u64;
         let clock = std::time::Instant::now();
         let mut buffer = [0u8; 65536];

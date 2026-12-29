@@ -63,24 +63,64 @@ fn read_logs(directory: &Path, request: &Value, live: Option<&Status>) -> Result
             );
         }
         start = offset;
-        end = end.min(start.saturating_add(LIMIT as u64));
-    } else {
-        start = start.max(end.saturating_sub(LIMIT as u64));
     }
-    let mut bytes = Vec::with_capacity((end.saturating_sub(start)) as usize);
+    // Cursors are physical offsets in the shared stream. Limit the selected
+    // bytes, not the distance between two writes by the same application.
+    let mut spans = Vec::new();
     let mut position = base;
-    for (path, size) in files {
+    for (path, size) in &files {
+        let size = *size;
         let lower = start.max(position);
         let upper = end.min(position + size);
         if lower < upper {
-            let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
-            file.seek(SeekFrom::Start(lower - position))
-                .map_err(|error| error.to_string())?;
-            file.take(upper - lower)
-                .read_to_end(&mut bytes)
-                .map_err(|error| error.to_string())?;
+            if let Some(key) = operation.and_then(|op| op.key) {
+                let index = fs::read(path.with_extension("idx")).map_err(|e| e.to_string())?;
+                if index.len() % 12 != 0 {
+                    return Err("Índice de logs incompleto".into());
+                }
+                let mut next = position + size;
+                let first = spans.len();
+                for record in index.rchunks_exact(12) {
+                    let at = position + u32::from_le_bytes(record[..4].try_into().unwrap()) as u64;
+                    if at > next { return Err("Índice de logs inválido".into()); }
+                    if u64::from_le_bytes(record[4..].try_into().unwrap()) == key
+                        && at.max(lower) < next.min(upper) {
+                        spans.push((path, position, at.max(lower), next.min(upper)));
+                    }
+                    next = at;
+                    if next <= lower { break; }
+                }
+                spans[first..].reverse();
+            } else {
+                spans.push((path, position, lower, upper));
+            }
         }
         position += size;
+    }
+    let length = spans.iter().map(|(_, _, a, b)| b - a).sum::<u64>();
+    let mut skip = if after.is_some() { 0 } else { length.saturating_sub(LIMIT as u64) };
+    let mut bytes = Vec::with_capacity(length.min(LIMIT as u64) as usize);
+    let mut opened: Option<(&PathBuf, fs::File)> = None;
+    for (path, position, mut lower, upper) in spans {
+        if skip >= upper - lower {
+            skip -= upper - lower;
+            continue;
+        }
+        lower += skip;
+        skip = 0;
+        if bytes.is_empty() { start = lower; }
+        if opened.as_ref().is_none_or(|(previous, _)| previous != &path) {
+            let file = fs::File::open(path).map_err(|e| e.to_string())?;
+            opened = Some((path, file));
+        }
+        let file = &mut opened.as_mut().unwrap().1;
+        file.seek(SeekFrom::Start(lower - position)).map_err(|e| e.to_string())?;
+        let n = (upper - lower).min((LIMIT - bytes.len()) as u64);
+        file.take(n).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() == LIMIT && after.is_some() && length > LIMIT as u64 {
+            end = lower + n;
+            break;
+        }
     }
     if after.is_some() && end < scope_end {
         while std::str::from_utf8(&bytes)
@@ -139,7 +179,7 @@ fn read_logs(directory: &Path, request: &Value, live: Option<&Status>) -> Result
         "last_write_at_ms":fs::metadata(directory.join("current.log")).ok().and_then(|metadata| metadata.modified().ok()).and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|duration| duration.as_millis() as u64),
         "cursor":journal.as_ref().map(|journal| format!("{}@{}:{}", journal.stream,selected.unwrap_or("all"),end)),
         "has_more":end < scope_end,"retention_truncated":scope_start < base,
-        "window_truncated":after.is_none() && start > scope_start.max(base),"tail_truncated":skip > 0,
+        "window_truncated":after.is_none() && length > LIMIT as u64,"tail_truncated":skip > 0,
         "partial_line":start > scope_start || end < scope_end}),
     )
 }
@@ -163,6 +203,9 @@ pub fn timestamp() -> u64 {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Operation {
+    // Entries predating simultaneous applications own one contiguous interval.
+    #[serde(default)]
+    key: Option<u64>,
     start: u64,
     end: Option<u64>,
     status: Status,
@@ -213,11 +256,7 @@ impl Journal {
             operations: Vec::new(),
         });
         if let Ok(position) = journal.position(directory) {
-            if let Some(operation) = journal
-                .operations
-                .last_mut()
-                .filter(|operation| operation.end.is_none())
-            {
+            for operation in journal.operations.iter_mut().filter(|op| op.end.is_none()) {
                 operation.end = Some(position);
                 if operation.status.busy() {
                     operation.status.state = "interrupted".into();
@@ -248,37 +287,38 @@ impl Journal {
         fs::rename(pending, directory.join("observations.json")).map_err(|error| error.to_string())
     }
 
-    pub fn begin(&mut self, directory: &Path, status: &Status) -> Result<(), String> {
+    pub fn begin(&mut self, directory: &Path, status: &Status) -> Result<u64, String> {
         let position = self.position(directory)?;
-        if let Some(previous) = self
-            .operations
-            .last_mut()
-            .filter(|operation| operation.end.is_none())
-        {
-            previous.end = Some(position);
-        }
+        let key = self.operations.last().and_then(|op| op.key).unwrap_or(0)
+            .checked_add(1).ok_or("Se agotaron los identificadores de logs")?;
         self.operations.push(Operation {
+            key: Some(key),
             start: position,
             end: None,
             status: status.clone(),
         });
         if self.operations.len() > 100 {
-            self.operations.remove(0);
+            if let Some(index) = self.operations.iter().position(|op| op.end.is_some()) {
+                self.operations.remove(index);
+            }
         }
-        self.save(directory)?;
+        if let Err(error) = self.save(directory) {
+            self.operations.pop();
+            return Err(error);
+        }
         if directory.join("rotation.pending").exists() {
             fs::remove_file(directory.join("rotation.pending"))
                 .map_err(|error| error.to_string())?;
         }
-        Ok(())
+        Ok(key)
     }
 
     pub fn checkpoint(&mut self, directory: &Path, status: &Status) -> Result<(), String> {
         let position = self.position(directory)?;
         if let Some(operation) = self
             .operations
-            .last_mut()
-            .filter(|operation| operation.status.operation_id == status.operation_id)
+            .iter_mut()
+            .find(|operation| operation.status.operation_id == status.operation_id)
         {
             operation.status = status.clone();
             if !status.busy() {

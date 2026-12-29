@@ -39,7 +39,7 @@ Soma no requiere Codex, IA, cuentas de servicios, Rust, IntelliJ, .NET ni Java p
 - **Stop** solicita Ctrl+C; tras 15 segundos puede finalizar únicamente su árbol de procesos.
 - **Terminal** abre una terminal externa en la carpeta del proyecto.
 
-Cerrar Soma detiene la aplicación y los trabajos que inició. Hay una aplicación por dueño y trabajos Maven concurrentes según CPU y RAM, en checkouts distintos, tenga o no interfaz abierta. Los logs visibles del backend se limitan a 2 MiB y el disco a tres segmentos de 10 MiB.
+Elegí **Nueva ejecución** para iniciar otra aplicación en un checkout distinto. El selector de ejecuciones permite ver el puerto, cambiar los logs visibles y aplicar **Stop** únicamente a la ejecución elegida. La ventana y la CLI comparten el mismo conjunto de ejecuciones. Cerrar la ventana o ejecutar `soma-cli close` detiene **todas** las aplicaciones y los trabajos de ese dueño. Los logs de las aplicaciones comparten un visor de 2 MiB y tres segmentos de 10 MiB en disco con índices de atribución por operación.
 
 La CLI distingue una ventana cerrada de un canal local inaccesible. Si Windows deniega la conexión, devuelve `ok:false`, `code:"access_denied"` y `os_error:5`; no abre otra instancia, no informa `closed`/`stopped` y no reemplaza la consulta por datos históricos. Otros errores de conexión devuelven `ipc_unavailable`. Solo la ausencia del canal permite abrir Soma o consultar el historial offline. Ejecutá la CLI desde un contexto autorizado para acceder al dueño existente; no es necesario reiniciarlo ni ampliar los permisos del canal.
 
@@ -62,16 +62,35 @@ soma-cli worktrees --path C:\repos\mi-proyecto
 soma-cli switch --path C:\repos\mi-worktree --branch mi-rama
 soma-cli run --path C:\repos\mi-worktree --config local
 soma-cli status
-soma-cli logs --tail 200
+soma-cli logs --operation ID_DEVUELTO --tail 200
 soma-cli wait --operation ID_DEVUELTO --ready --timeout 180
 soma-cli stop --operation ID_DEVUELTO
 ```
 
-La CLI reutiliza el dueño del mismo directorio de datos. Si no existe, inicia uno temporal sin crear ventanas. Al terminar la aplicación y vaciarse la cola de trabajos, ese dueño se cierra después de dos segundos ociosos; consultar estado o logs no impide el cierre. `soma-cli show` o abrir Soma manualmente muestra la interfaz del mismo proceso y la conserva hasta cerrarla explícitamente. Una ventana abierta por el usuario no se cierra automáticamente.
+La CLI reutiliza el dueño del mismo directorio de datos. Si no existe, inicia uno temporal sin crear ventanas. Al terminar la última aplicación y vaciarse la cola de trabajos, ese dueño se cierra después de dos segundos ociosos. Consultar estado o logs no impide el cierre. `soma-cli show` o abrir Soma manualmente muestra la interfaz del mismo proceso y la conserva hasta cerrarla explícitamente. Una ventana abierta por el usuario no se cierra automáticamente.
 
-`--path` identifica el checkout exacto de un proyecto registrado, incluidos sus worktrees. `--project ID` conserva la selección del dueño existente. `status` incluye directorio, rama, commit y estado de readiness; `owner.pid` y `owner.temporary` identifican el dueño. `stop --operation ID` rechaza un ID distinto del actual; Stop manual desde la ventana sigue disponible.
+`--path` identifica el checkout exacto de un proyecto registrado, incluidos sus worktrees. `--project ID` conserva la selección del dueño existente. `owner.pid` y `owner.temporary` identifican al dueño.
 
 `--wait` espera la finalización del proceso. Para servidores, `run --wait-ready` o `wait --operation ID --ready` espera la API sin esperar que termine Java. `config-path` devuelve la ruta editable y `validate` comprueba la configuración sin imprimir valores de variables.
+
+### Ejecuciones simultáneas
+
+Cada checkout admite una ejecución activa. Para trabajar en dos ramas del mismo proyecto, usá dos worktrees existentes y el mismo directorio de datos de Soma.
+
+```powershell
+$a = soma-cli run --path C:\repos\mi-app | ConvertFrom-Json
+$b = soma-cli run --path C:\repos\mi-app-otra-rama | ConvertFrom-Json
+(soma-cli status | ConvertFrom-Json).operations | Format-Table operation_id, directory, state, port
+soma-cli wait --operation $b.operation_id --ready
+soma-cli status --operation $b.operation_id --health
+soma-cli stop --operation $a.operation_id
+```
+
+- **Identidad.** Guardá cada `operation_id`. `status` enumera `active_count` y `operations` con directorio, rama, commit, estado, readiness, `port` y `private_working_set_bytes` del árbol de procesos cuando hay muestra. Cuando hay muestras de todos los árboles activos, `total_private_working_set_bytes` muestra su suma y la ventana la expresa en MiB. Ese total excluye al dueño y los trabajos Maven independientes. El puerto se asigna al terminar el build. Con una sola ejecución, `status.status` conserva el formato habitual. Con varias, su `state` es `multiple` y `stop`, `restart` y `status --health` requieren `--operation ID` o devuelven `operation_required`. Los logs sin selector mezclan todas las ejecuciones.
+- **Reinicio.** `restart --operation ID` detiene únicamente esa ejecución, espera a que libere el checkout y devuelve un ID nuevo. Si se conserva la configuración, intenta recuperar el puerto asignado. Usá el ID nuevo para esperarla o detenerla. `wait` conserva el resultado anterior. `stop --operation ID --wait --timeout 30` solicita la parada y espera el resultado, con el mismo código `stopped` que `wait` al detenerse.
+- **Puertos.** En un `java_jar` con el cargador estándar de Spring Boot, perfiles de Spring, una URL de Actuator, un puerto configurado en `PORT` o `SERVER_PORT`, o argumentos `-Dserver.port=` o `--server.port=`, Soma intenta conservar el puerto. Si está ocupado elige otro libre. Ajusta las dos variables, esos argumentos y la URL de readiness que comparte el puerto. Los cambios afectan solo al proceso lanzado. Los archivos, la huella del build y los endpoints de gestión en otro puerto se conservan. Si Actuator tiene puerto propio, indicá `MANAGEMENT_SERVER_PORT`, `-Dmanagement.server.port=` o `--management.server.port=` para distinguirlo del puerto HTTP incluso cuando este último es implícito.
+- **Control explícito.** Usá `--port 8090` para exigir ese puerto (el arranque falla con `port_busy` si está ocupado), `--port fixed` para dejar intacta la configuración o `--port auto` para activar la asignación incluso en comandos genéricos. Un puerto configurado en cero conserva por defecto la elección de la aplicación. El proceso debe respetar las variables o los argumentos. Aislá por separado bases de datos, proveedores, puertos adicionales y servicios externos.
+- **Recursos.** El dueño compila de a una las aplicaciones que requieren build. Una JVM ya iniciada y `--reuse` no retienen ese turno. Para admitir otra ejecución, Soma descuenta de la RAM disponible la reserva `job_ram_reserve_mb` (3584 MiB por defecto, hasta un cuarto de la RAM en equipos de menos de 8 GiB) y lo que aún falta por ocupar de los arranques pendientes. Estima cada arranque con `-Xmx` o `-XX:MaxHeapSize`, con 512 MiB como alternativa. Es una estimación y el consumo real puede superar el heap. Ante `insufficient_memory`, las aplicaciones activas siguen corriendo y podés reintentar al liberar memoria. No hay un cupo fijo de aplicaciones.
 
 ### Logs por operación y salud actual
 
@@ -218,7 +237,7 @@ En NTFS local, `fingerprint.inventory_hit` indica que Soma empezó la verificaci
 
 `resource_usage` describe el árbol de procesos de un job finito. Las operaciones de aplicación devuelven una lista por fase. Soma lee los contadores de Windows `cpu_ms`, `read_bytes` y `peak_commit_bytes` al terminar la espera del worker, antes de cerrar su Job Object. Si quedan descendientes, su actividad posterior a esa lectura queda fuera del recibo. `sampled_peak_private_working_set_bytes` es el mayor total de memoria residente privada observado, con muestras de hasta una vez por segundo. Los picos entre muestras pueden superar ese valor. `working_set_samples` cuenta muestras completas. Un contador ausente indica que Windows no lo entregó o que el recibo se generó con una versión anterior.
 
-Para permitir tests mientras una aplicación Java sigue activa, añadí `"snapshot": true` a su `run` de tipo `java_jar` únicamente si el JAR es autocontenido. Soma copia y verifica el JAR, conserva el CWD original y ejecuta esa copia hasta el próximo reinicio. No aísla archivos externos, bases de datos o puertos: elegí un entorno de pruebas adecuado. Los runtimes genéricos y JAR sin esta opción mantienen la exclusión del checkout. Los cambios de rama siguen bloqueados mientras corre una aplicación.
+Para permitir tests mientras una aplicación Java sigue activa, añadí `"snapshot": true` a su `run` de tipo `java_jar` únicamente si el JAR es autocontenido. Soma copia y verifica el JAR, conserva el CWD original y ejecuta esa copia hasta el próximo reinicio. Aislá los archivos externos, las bases de datos y los puertos que usan los tests. Los runtimes genéricos y JAR sin esta opción mantienen la exclusión del checkout. La aplicación bloquea los cambios de rama de su propio checkout.
 
 Una política local puede configurar `job_adapter` como comando con `executable` y `args`. Soma añade `-RequestFile RUTA`; el JSON transitorio identifica el Wrapper, argumentos, directorio y proxy de Soma. El adaptador debe pasar el proxy `soma_cli __maven_child --request RUTA -- ARGUMENTOS_MAVEN` por su launcher, con los argumentos como array. El proxy avisa después de la admisión y ejecuta el Wrapper con los argumentos efectivos. Sin adaptador se usa ese proxy directamente. No hay servicio, JVM Maven residente ni dependencia de herramientas de IA.
 

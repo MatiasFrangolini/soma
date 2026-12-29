@@ -1,4 +1,4 @@
-use crate::{engine::Engine, model::Store};
+use crate::{applications::{Applications, Start}, model::Store};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -110,7 +110,7 @@ pub fn request_or_launch(store: &Store, request: &Value) -> Result<Value, Reques
     }
     Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Soma no pudo abrir su canal local").into())
 }
-pub(crate) fn serve(engine: Arc<Engine>, jobs: Arc<crate::jobs::Jobs>, control: Arc<Mutex<crate::owner::Control>>) {
+pub(crate) fn serve(engine: Arc<Applications>, jobs: Arc<crate::jobs::Jobs>, control: Arc<Mutex<crate::owner::Control>>) {
     std::thread::spawn(move || unsafe {
         let mut descriptor = std::ptr::null_mut();
         let sddl = crate::wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)");
@@ -172,7 +172,7 @@ pub(crate) fn serve(engine: Arc<Engine>, jobs: Arc<crate::jobs::Jobs>, control: 
                                 crate::lifecycle::event(&engine.store.home, "close_requested", json!({"source":"ipc"}));
                                 owner.closing = true;
                                 jobs.shutdown();
-                                engine.stop();
+                                engine.shutdown();
                             }
                             dispatch(&engine, &jobs, &value)
                         };
@@ -194,7 +194,7 @@ pub(crate) fn serve(engine: Arc<Engine>, jobs: Arc<crate::jobs::Jobs>, control: 
         CloseHandle(handle);
     });
 }
-fn dispatch(engine: &Arc<Engine>, jobs: &Arc<crate::jobs::Jobs>, r: &Value) -> Value {
+fn dispatch(engine: &Arc<Applications>, jobs: &Arc<crate::jobs::Jobs>, r: &Value) -> Value {
     match r["command"].as_str().unwrap_or("") {
         "job_submit" => match serde_json::from_value(r["request"].clone()) {
             Ok(request) => jobs.submit(request),
@@ -216,20 +216,9 @@ fn dispatch(engine: &Arc<Engine>, jobs: &Arc<crate::jobs::Jobs>, r: &Value) -> V
         "job_logs" => jobs.logs(r["job"].as_str().unwrap_or(""), r),
         "job_started" => jobs.started(r["job"].as_str().unwrap_or(""), r["token"].as_str().unwrap_or(""),
             serde_json::from_value(r["args"].clone()).unwrap_or_default()),
-        "status" => {
-            engine.observe_status(r)
-        }
-        "logs" => {
-            let status = engine.state.lock().unwrap();
-            let logs = engine.logs.lock().unwrap();
-            logs.observe(r, &status)
-        }
-        "run" | "build" | "reuse" => engine.start(
-            r["project"].as_str().unwrap_or(""),
-            r["config"].as_str(),
-            r["command"].as_str().unwrap(),
-        ),
-        "start_target" => {
+        "status" => engine.observe_status(r),
+        "logs" => engine.observe_logs(r),
+        "run" | "build" | "reuse" | "start_target" | "restart" => {
             let readiness = match r.get("readiness").filter(|v| !v.is_null()) {
                 Some(value) => match serde_json::from_value(value.clone()) {
                     Ok(value) => Some(value),
@@ -237,70 +226,28 @@ fn dispatch(engine: &Arc<Engine>, jobs: &Arc<crate::jobs::Jobs>, r: &Value) -> V
                 },
                 None => None,
             };
-            engine.start_at(
-                r["project"].as_str().unwrap_or(""),
-                r["config"].as_str(),
-                r["mode"].as_str().unwrap_or("run"),
-                r["directory"].as_str().map(std::path::Path::new),
-                readiness,
-            )
+            let port = match crate::ports::Policy::parse(r["port"].as_str()) {
+                Ok(policy) => policy,
+                Err(error) => return crate::error(error),
+            };
+            let mode = if r["command"] == "start_target" {
+                r["mode"].as_str().unwrap_or("run")
+            } else {
+                r["command"].as_str().unwrap()
+            };
+            engine.start(Start {
+                project: r["project"].as_str().map(str::to_owned),
+                config: r["config"].as_str().map(str::to_owned),
+                directory: r["directory"].as_str().map(std::path::PathBuf::from),
+                mode: mode.into(), readiness, port,
+            }, r["operation"].as_str())
         }
         "switch" => engine.switch_branch(
             r["project"].as_str().unwrap_or(""),
             r["directory"].as_str().map(std::path::Path::new),
             r["branch"].as_str().unwrap_or(""),
         ),
-        "stop" => engine.stop_expected(r["operation"].as_str()),
-        "restart" => {
-            let status = engine.status();
-            if let Some(expected) = r["operation"].as_str() {
-                if status.operation_id.as_deref() != Some(expected) {
-                    return json!({"ok":false,"code":"operation_replaced","error":"La ejecución actual tiene otro ID","status":status});
-                }
-            }
-            let directory = r["directory"]
-                .as_str()
-                .map(std::path::PathBuf::from)
-                .or(status.directory.clone());
-            let project = r["project"].as_str().map(str::to_owned).or(status.project);
-            let config = r["config"].as_str().map(str::to_owned).or(status.config);
-            if let Some(project) = project {
-                if engine.status().busy() {
-                    let stopped = engine.stop_expected(r["operation"].as_str());
-                    if stopped["ok"] != true {
-                        return stopped;
-                    }
-                    let e = engine.clone();
-                    std::thread::spawn(move || {
-                        for _ in 0..240 {
-                            if !e.status().busy() {
-                                e.start_at(
-                                    &project,
-                                    config.as_deref(),
-                                    "run",
-                                    directory.as_deref(),
-                                    None,
-                                );
-                                return;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(100));
-                        }
-                        e.note("Restart no completado: la ejecución anterior no terminó");
-                    });
-                    json!({"ok":true,"state":"restarting"})
-                } else {
-                    engine.start_at(
-                        &project,
-                        config.as_deref(),
-                        "run",
-                        directory.as_deref(),
-                        None,
-                    )
-                }
-            } else {
-                crate::error("Falta proyecto")
-            }
-        }
+        "stop" => engine.stop(r["operation"].as_str()),
         "show" => {
             unsafe {
                 PostMessageW(WINDOW.load(Ordering::SeqCst) as _, SHOW, 0, 0);

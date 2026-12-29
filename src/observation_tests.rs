@@ -92,6 +92,40 @@ fn execution_scope_and_cursor_survive_offline_reads_without_mixing_runs() {
 }
 
 #[test]
+fn interleaved_writers_keep_their_own_cursors_across_rotations_and_reopen() {
+    let fixture = Fixture::new();
+    let mut book = LogBook::new(fixture.0.clone());
+    book.segment_limit = 48;
+    let mut first = status("one");
+    let a = book.begin(&first).unwrap();
+    book.append_for(a, "first\n".into());
+    let cursor = fixture.read(json!({"operation":"one"}))["cursor"].clone();
+    let second = status("two");
+    let b = book.begin(&second).unwrap();
+    for _ in 0..6 {
+        book.append_for(b, "second\n".into());
+        book.append_for(a, "ñ✓\n".into());
+    }
+    first.state = "stopped".into();
+    book.checkpoint(&first);
+    let mut view = String::new();
+    assert!(book.update_view(Some(a), &mut view));
+    book.append_for(b, "after stop\n".into());
+    assert!(!book.update_view(Some(a), &mut view));
+    assert_eq!(view, format!("first\n{}", "ñ✓\n".repeat(6)));
+    assert_eq!(fixture.read(json!({"operation":"one","after":cursor}))["text"], "ñ✓\n".repeat(6));
+    drop(book);
+    let _reopened = LogBook::new(fixture.0.clone());
+    let one = fixture.read(json!({"operation":"one"}));
+    assert_eq!(one["operation"]["state"], "stopped");
+    assert_eq!(one["text"], format!("first\n{}", "ñ✓\n".repeat(6).trim_end()));
+    let two = fixture.read(json!({"operation":"two"}));
+    assert_eq!(two["operation"]["state"], "interrupted");
+    assert_eq!(two["text"], format!("{}after stop", "second\n".repeat(6)));
+    assert!(fixture.read(json!({}))["text"].as_str().unwrap().contains("first\nsecond\nñ✓"));
+}
+
+#[test]
 fn rotation_reports_evicted_cursors_and_retains_unicode_and_attribution() {
     let fixture = Fixture::new();
     let mut book = LogBook::new(fixture.0.clone());

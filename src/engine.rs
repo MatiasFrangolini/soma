@@ -59,6 +59,8 @@ pub struct Status {
     pub head: Option<String>,
     pub readiness: String,
     pub readiness_checked_at_ms: Option<u64>,
+    pub port: Option<u16>,
+    pub private_working_set_bytes: Option<u64>,
 }
 impl Default for Status {
     fn default() -> Self {
@@ -80,6 +82,8 @@ impl Default for Status {
             head: None,
             readiness: "not_configured".into(),
             readiness_checked_at_ms: None,
+            port: None,
+            private_working_set_bytes: None,
         }
     }
 }
@@ -114,17 +118,24 @@ impl Status {
             .filter(|path| path.extension().is_some_and(|ext| ext == "json")
                 && path.file_stem().is_some_and(|stem| stem.to_string_lossy().bytes().all(|b| b.is_ascii_digit() || b == b'-')))
             .collect::<Vec<_>>();
-        results.sort();
+        // A long-running backend can finish after many newer operations.
+        // Retain by completion time so wait can still retrieve that result.
+        if results.len() > 100 {
+            results.sort_by_cached_key(|path| fs::metadata(path).and_then(|m| m.modified()).ok());
+        }
         for path in results.iter().take(results.len().saturating_sub(100)) { fs::remove_file(path)?; }
         Ok(())
     }
 }
 pub struct LogBook {
-    pub text: VecDeque<String>,
+    text: VecDeque<(u64, String)>,
     pub bytes: usize,
     pub generation: u64,
     dir: PathBuf,
     file: Option<File>,
+    index: Option<File>,
+    writer: Option<u64>,
+    latest: u64,
     size: u64,
     visible_limit: usize,
     segment_limit: u64,
@@ -142,6 +153,9 @@ impl LogBook {
             generation: 0,
             dir: dir.clone(),
             file: None,
+            index: None,
+            writer: None,
+            latest: 0,
             size,
             visible_limit: VISIBLE,
             segment_limit: DISK,
@@ -157,33 +171,43 @@ impl LogBook {
                 .is_ok()
                 && !bytes.is_empty()
             {
-                book.push("[Soma] Historial anterior; no hay una ejecución activa.\n".into());
-                book.push(String::from_utf8_lossy(&bytes).replace('\0', ""));
+                book.push(u64::MAX, "[Soma] Historial anterior; no hay una ejecución activa.\n".into());
+                book.push(u64::MAX, String::from_utf8_lossy(&bytes).replace('\0', ""));
             }
         }
         book
     }
-    fn write_disk(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+    fn write_disk(&mut self, key: u64, mut bytes: &[u8]) -> std::io::Result<()> {
         while !bytes.is_empty() {
             if self.size >= self.segment_limit {
                 self.journal.rotating(&self.dir)?;
                 let discarded = fs::metadata(self.dir.join("previous-2.log")).map(|metadata| metadata.len()).unwrap_or(0);
                 self.file.take();
-                let _ = fs::remove_file(self.dir.join("previous-2.log"));
-                if self.dir.join("previous-1.log").exists() {
-                    fs::rename(
-                        self.dir.join("previous-1.log"),
-                        self.dir.join("previous-2.log"),
-                    )?;
-                }
-                if self.dir.join("current.log").exists() {
-                    fs::rename(
-                        self.dir.join("current.log"),
-                        self.dir.join("previous-1.log"),
-                    )?;
+                self.index.take();
+                self.writer = None;
+                for ext in ["log", "idx"] {
+                    let previous = self.dir.join("previous-1").with_extension(ext);
+                    let oldest = self.dir.join("previous-2").with_extension(ext);
+                    let current = self.dir.join("current").with_extension(ext);
+                    if oldest.exists() { fs::remove_file(&oldest)?; }
+                    if previous.exists() { fs::rename(&previous, oldest)?; }
+                    if current.exists() { fs::rename(current, previous)?; }
                 }
                 self.size = 0;
                 self.journal.rotated(&self.dir, discarded)?;
+            }
+            // One marker per change of writer, before its bytes. The three
+            // rotating text files and the global cursor retain their old format.
+            if (key != 0 || self.writer.is_some()) && self.writer != Some(key) {
+                if self.index.is_none() {
+                    self.index = Some(fs::OpenOptions::new().create(true).append(true)
+                        .open(self.dir.join("current.idx"))?);
+                }
+                let mut record = [0u8; 12];
+                record[..4].copy_from_slice(&(self.size as u32).to_le_bytes());
+                record[4..].copy_from_slice(&key.to_le_bytes());
+                self.index.as_mut().unwrap().write_all(&record)?;
+                self.writer = Some(key);
             }
             if self.file.is_none() {
                 self.file = Some(
@@ -201,18 +225,21 @@ impl LogBook {
         Ok(())
     }
     pub fn append(&mut self, text: String) {
-        if let Err(e) = self.write_disk(text.as_bytes()) {
+        self.append_for(self.latest, text);
+    }
+    pub(crate) fn append_for(&mut self, key: u64, text: String) {
+        if let Err(e) = self.write_disk(key, text.as_bytes()) {
             self.write_error = Some(e.to_string());
             self.file.take();
-            self.push(format!("\n[Soma] Error escribiendo logs: {e}\n"));
+            self.push(key, format!("\n[Soma] Error escribiendo logs: {e}\n"));
         }
-        self.push(text);
+        self.push(key, text);
     }
-    fn push(&mut self, text: String) {
+    fn push(&mut self, key: u64, text: String) {
         self.bytes += text.len();
-        self.text.push_back(text);
+        self.text.push_back((key, text));
         while self.bytes > self.visible_limit {
-            if let Some(s) = self.text.pop_front() {
+            if let Some((_, s)) = self.text.pop_front() {
                 self.bytes -= s.len();
             } else {
                 break;
@@ -220,15 +247,24 @@ impl LogBook {
         }
         self.generation = self.generation.wrapping_add(1);
     }
-    pub fn snapshot(&self) -> String {
-        self.text.iter().map(String::as_str).collect()
+    pub fn update_view(&self, selected: Option<u64>, displayed: &mut String) -> bool {
+        let visible = self.text.iter().filter(|(key, _)| selected.is_none_or(|s| s == *key || *key == 0))
+            .map(|(_, s)| s.as_str());
+        // A peer can advance the global generation without changing this
+        // view. Preserve the user's selection and avoid repainting the edit.
+        let unchanged = visible.clone().try_fold(displayed.as_str(), |rest, part| rest.strip_prefix(part));
+        if unchanged == Some("") { return false; }
+        displayed.clear();
+        displayed.extend(visible);
+        true
     }
-    pub fn begin(&mut self, status: &Status) -> Result<()> {
-        self.journal.begin(&self.dir, status)
+    pub fn begin(&mut self, status: &Status) -> Result<u64> {
+        self.latest = self.journal.begin(&self.dir, status)?;
+        Ok(self.latest)
     }
     pub fn checkpoint(&mut self, status: &Status) {
         if let Err(error) = self.journal.checkpoint(&self.dir, status) {
-            self.push(format!("\n[Soma] No se pudo guardar la observación: {error}\n"));
+            self.push(0, format!("\n[Soma] No se pudo guardar la observación: {error}\n"));
         }
     }
     pub fn observe(&self, request: &Value, status: &Status) -> Value {
@@ -238,9 +274,9 @@ impl LogBook {
         result["write_error"] = json!(self.write_error);
         result
     }
-    pub fn clear(&mut self) {
-        self.text.clear();
-        self.bytes = 0;
+    pub fn clear(&mut self, selected: Option<u64>) {
+        self.text.retain(|(key, _)| selected.is_some_and(|s| s != *key && *key != 0));
+        self.bytes = self.text.iter().map(|(_, s)| s.len()).sum();
         self.generation = self.generation.wrapping_add(1);
     }
 }
@@ -248,7 +284,9 @@ pub struct Engine {
     pub store: Store,
     pub state: Mutex<Status>,
     pub logs: Arc<Mutex<LogBook>>,
-    cancel: Mutex<Option<Arc<AtomicBool>>>,
+    pub(crate) log_key: u64,
+    cancel: Arc<AtomicBool>,
+    pending_result: AtomicBool,
     health: Mutex<Option<HealthTarget>>,
     ram_bytes: AtomicU64,
 }
@@ -278,32 +316,25 @@ impl Drop for SnapshotFile {
     }
 }
 impl Engine {
-    pub fn new(store: Store) -> Arc<Self> {
-        // Called only by the owner after acquiring its data-directory mutex.
-        if let Ok(entries) = fs::read_dir(store.home.join("runs")) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !name.is_empty() && name.bytes().all(|c|c.is_ascii_digit() || c == b'-') {
-                    let _ = fs::remove_file(entry.path().join("application.jar"));
-                    let _ = fs::remove_dir(entry.path());
-                }
-            }
-        }
-        Arc::new(Self {
-            logs: Arc::new(Mutex::new(LogBook::new(store.home.join("logs")))),
-            store,
-            state: Mutex::new(Status::default()),
-            cancel: Mutex::new(None),
+    pub(crate) fn application(store: Store, logs: Arc<Mutex<LogBook>>, status: Status) -> Result<Arc<Self>> {
+        let log_key = logs.lock().unwrap().begin(&status)?;
+        Ok(Arc::new(Self {
+            store, logs, log_key,
+            state: Mutex::new(status),
+            cancel: Arc::new(AtomicBool::new(false)),
+            pending_result: AtomicBool::new(false),
             health: Mutex::new(None),
             ram_bytes: AtomicU64::new(0),
-        })
+        }))
     }
     pub(crate) fn finite(store: Store) -> Arc<Self> {
         let mut logs = LogBook::new(store.home.join("logs"));
         logs.visible_limit = 64 * 1024;
         logs.segment_limit = 1024 * 1024;
         Arc::new(Self { logs: Arc::new(Mutex::new(logs)), store,
-            state: Mutex::new(Status::default()), cancel: Mutex::new(None), health: Mutex::new(None),
+            state: Mutex::new(Status::default()), log_key: 0,
+            cancel: Arc::new(AtomicBool::new(false)), pending_result: AtomicBool::new(false),
+            health: Mutex::new(None),
             ram_bytes: AtomicU64::new(0) })
     }
     /// RAM the running process tree holds now; 0 when idle or unknown.
@@ -321,7 +352,20 @@ impl Engine {
         self.execute_internal(command, env, cancel, None, shared, true, active_test_jobs)
     }
     pub fn status(&self) -> Status {
-        self.state.lock().unwrap().clone()
+        let mut status = self.state.lock().unwrap().clone();
+        let bytes = self.ram_bytes();
+        status.private_working_set_bytes = (bytes > 0).then_some(bytes);
+        status
+    }
+    pub(crate) fn busy(&self) -> bool {
+        self.state.lock().unwrap().busy()
+    }
+    pub(crate) fn flush_result(&self) -> std::io::Result<()> {
+        if self.pending_result.load(Ordering::Acquire) {
+            self.status().persist(&self.store)?;
+            self.pending_result.store(false, Ordering::Release);
+        }
+        Ok(())
     }
     pub fn observe_status(&self, request: &Value) -> Value {
         let status = self.status();
@@ -353,89 +397,47 @@ impl Engine {
         self.logs
             .lock()
             .unwrap()
-            .append(format!("\n[Soma] {}\n", text.as_ref()));
+            .append_for(self.log_key, format!("\n[Soma] {}\n", text.as_ref()));
     }
     fn phase(&self, phase: &str, state: &str) {
         let mut s = self.state.lock().unwrap();
+        if s.state == "stopping" { return; }
         s.phase = phase.into();
         s.state = state.into();
     }
-    pub fn stop(&self) -> Value {
-        self.stop_expected(None)
-    }
-    pub fn stop_expected(&self, expected: Option<&str>) -> Value {
+    pub(crate) fn stop(&self) -> Value {
         let mut s = self.state.lock().unwrap();
-        if expected.is_some() && expected != s.operation_id.as_deref() {
-            return json!({"ok":false,"code":"operation_replaced","error":"El ID no corresponde a la ejecución actual","status":*s});
-        }
         if !s.busy() {
             return json!({"ok":true,"state":s.state});
         }
-        if let Some(flag) = self.cancel.lock().unwrap().as_ref() {
-            flag.store(true, Ordering::SeqCst);
-        }
+        self.cancel.store(true, Ordering::SeqCst);
         s.state = "stopping".into();
         json!({"ok":true,"operation_id":s.operation_id,"state":"stopping"})
     }
-    pub fn start(self: &Arc<Self>, project: &str, config: Option<&str>, mode: &str) -> Value {
-        self.start_at(project, config, mode, None, None)
-    }
-    pub fn start_at(
+    pub(crate) fn launch(
         self: &Arc<Self>,
-        project: &str,
-        config: Option<&str>,
-        mode: &str,
-        directory: Option<&Path>,
-        readiness: Option<crate::readiness::Readiness>,
-    ) -> Value {
-        if !matches!(mode, "build" | "run" | "reuse") {
-            return crate::error("Modo inválido");
-        }
-        let (p, mut c) = match self.store.target(project, config, directory) {
-            Ok(v) => v,
-            Err(e) => return crate::error(e),
-        };
-        if let Some(value) = readiness {
-            c.readiness = Some(value);
-        }
-        if let Some(value) = &c.readiness {
-            if let Err(error) = value.target() {
-                return crate::error(error);
-            }
-        }
-        let mut s = self.state.lock().unwrap();
-        if s.busy() {
-            return json!({"ok":false,"code":"busy","error":"Ya hay una ejecución activa"});
-        }
-        let id = format!(
-            "{}-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            std::process::id()
-        );
-        *s = Status {
-            state: "checking".into(),
-            operation_id: Some(id.clone()),
-            project: Some(p.id.clone()),
-            config: Some(c.id.clone()),
-            started_at: Some(now()),
-            directory: Some(p.directory.clone()),
-            ..Default::default()
-        };
-        if let Err(error) = self.logs.lock().unwrap().begin(&s) {
-            s.state = "failed".into();
-            s.error = Some(error.clone());
-            return crate::error(error);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        *self.cancel.lock().unwrap() = Some(cancel.clone());
+        p: Project,
+        c: Config,
+        options: crate::applications::Options,
+        builds: Arc<Mutex<()>>,
+        previous: Option<Arc<Engine>>,
+    ) {
         let own = self.clone();
-        let mode = mode.to_owned();
         std::thread::spawn(move || {
-            own.note(format!("{} / {} · {}", p.name, c.name, mode));
-            let result = own.operation(&p, &c, &mode, &cancel);
+            let cancel = &own.cancel;
+            if let Some(previous) = previous {
+                // The replacement is already registered. It owns the checkout
+                // slot until its predecessor has actually released the leases.
+                while previous.busy() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            own.note(format!("{} / {} · {}", p.name, c.name, options.mode));
+            let result = if cancel.load(Ordering::SeqCst) {
+                Ok(0)
+            } else {
+                own.operation(&p, &c, &options, cancel, &builds)
+            };
             let mut s = own.state.lock().unwrap();
             s.worker_pid = None;
             match result {
@@ -462,25 +464,37 @@ impl Engine {
                 }
             }
             s.phase = "finalizado".into();
-            own.logs.lock().unwrap().checkpoint(&s);
-            *own.cancel.lock().unwrap() = None;
+            let mut logs = own.logs.lock().unwrap();
+            logs.checkpoint(&s);
             if let Err(error) = s.persist(&own.store) {
-                own.note(format!("No se pudo guardar el resultado de ejecución: {error}"));
+                own.pending_result.store(true, Ordering::Release);
+                logs.append_for(own.log_key, format!("\n[Soma] No se pudo guardar el resultado de ejecución: {error}\n"));
             }
         });
-        json!({"ok":true,"operation_id":id,"state":"checking"})
     }
     fn operation(
         &self,
         p: &Project,
         c: &Config,
-        mode: &str,
+        options: &crate::applications::Options,
         cancel: &Arc<AtomicBool>,
+        builds: &Mutex<()>,
     ) -> Result<u32> {
+        let mode = options.mode.as_str();
         let _runtime = if mode != "build" {
             Some(crate::git::CheckoutLease::runtime(&p.directory)?)
         } else { None };
         let mut checkout = Some(crate::git::CheckoutLease::acquire(&p.directory)?);
+        // Application builds commonly ask Maven for all cores (-T 1C). Only
+        // serialize this phase. Resident JVMs and --reuse never hold the gate.
+        let build_slot = if mode != "reuse" && c.build.is_some() {
+            self.phase("esperando compilación", "checking");
+            loop {
+                if cancel.load(Ordering::SeqCst) { return Ok(0); }
+                if let Ok(slot) = builds.try_lock() { break Some(slot); }
+                std::thread::sleep(Duration::from_millis(75));
+            }
+        } else { None };
         // Snapshot the checkout only after other Soma owners can no longer switch it.
         let branch = model::branch(&p.directory);
         let head = crate::git::head(&p.directory);
@@ -583,8 +597,9 @@ impl Engine {
         if cancel.load(Ordering::SeqCst) {
             return Ok(0);
         }
+        drop(build_slot);
         let mut snapshot_file = None;
-        let run = match &c.run {
+        let mut run = match &c.run {
             RunSpec::JavaJar {
                 artifact,
                 snapshot,
@@ -651,7 +666,7 @@ impl Engine {
                             .store
                             .home
                             .join("builds")
-                            .join(format!("{}-{}.jsa", p.id, c.id));
+                            .join(format!("{}-{}-{}.jsa", p.id, c.id, &target_hash[..16]));
                         arguments.push("-XX:+AutoCreateSharedArchive".into());
                         arguments.push(format!("-XX:SharedArchiveFile={}", archive.display()));
                     }
@@ -672,14 +687,23 @@ impl Engine {
                 directory: Some(p.directory.to_string_lossy().into()),
             },
         };
+        let mut env = env;
+        let mut readiness = c.readiness.clone();
+        let port = crate::ports::assign(options.port, options.previous_port, c, &mut run, &mut env, &mut readiness)?;
+        if let Some(lease) = &port {
+            self.state.lock().unwrap().port = Some(lease.port);
+            self.note(format!("Puerto de la aplicación: {}", lease.port));
+        }
+        if cancel.load(Ordering::SeqCst) { return Ok(0); }
         self.phase("aplicación", "starting");
-        self.state.lock().unwrap().readiness = if c.readiness.is_some() {
+        self.state.lock().unwrap().readiness = if readiness.is_some() {
             "pending"
         } else {
             "not_configured"
         }
         .into();
-        let result = self.execute(run, &env, cancel, c.readiness.as_ref());
+        let result = self.execute(run, &env, cancel, readiness.as_ref());
+        drop(port);
         drop(snapshot_file);
         result
     }
@@ -719,7 +743,7 @@ impl Engine {
             before.accounting(tree.job.0 as HANDLE);
         }
         let mut worker = NativeWorker::spawn(&exe, tree)?;
-        let _health_lease = HealthLease(&self.health);
+        let health_lease = HealthLease(&self.health);
         if let Some(spec) = readiness {
             let operation_id = self.status().operation_id;
             *self.health.lock().unwrap() = Some(HealthTarget {
@@ -747,6 +771,7 @@ impl Engine {
             .into_iter()
             .map(|mut file| {
                 let logs = self.logs.clone();
+                let key = self.log_key;
                 let tracker = maven_output.clone();
                 std::thread::spawn(move || {
                     let mut buf = [0; 8192];
@@ -763,7 +788,7 @@ impl Engine {
                                     if !s.is_empty() {
                                         let cleaned = s.replace('\0', "");
                                         tracker.observe(&cleaned, &mut line_carry);
-                                        logs.lock().unwrap().append(cleaned);
+                                        logs.lock().unwrap().append_for(key, cleaned);
                                     }
                                     pending.clear();
                                     break;
@@ -774,12 +799,12 @@ impl Engine {
                                         let cleaned = String::from_utf8_lossy(&pending[..valid])
                                             .replace('\0', "");
                                         tracker.observe(&cleaned, &mut line_carry);
-                                        logs.lock().unwrap().append(cleaned);
+                                        logs.lock().unwrap().append_for(key, cleaned);
                                     }
                                     let skip = valid + e.error_len().unwrap_or(0);
                                     pending.drain(..skip);
                                     if e.error_len().is_some() {
-                                        logs.lock().unwrap().append("�".into());
+                                        logs.lock().unwrap().append_for(key, "�".into());
                                     } else {
                                         break;
                                     }
@@ -790,7 +815,7 @@ impl Engine {
                     if !pending.is_empty() {
                         let cleaned = String::from_utf8_lossy(&pending).into_owned();
                         tracker.observe(&cleaned, &mut line_carry);
-                        logs.lock().unwrap().append(cleaned);
+                        logs.lock().unwrap().append_for(key, cleaned);
                     }
                     if !line_carry.is_empty() {
                         tracker.observe_line(&line_carry);
@@ -924,6 +949,8 @@ impl Engine {
             usage.since(&before);
         }
         self.state.lock().unwrap().resource_usage.push(usage);
+        // Retire the target before Windows can recycle this handle for a peer.
+        drop(health_lease);
         drop(worker);
         if let Some(tree) = &shared {
             // Closing the last handle ends an exclusive tree. A shared one must earn
@@ -955,19 +982,6 @@ impl Engine {
             saw_build_success: maven_output.saw_build_success.load(Ordering::Relaxed),
             saw_build_failure: maven_output.saw_build_failure.load(Ordering::Relaxed),
         })
-    }
-    pub fn switch_branch(&self, project: &str, directory: Option<&Path>, branch: &str) -> Value {
-        let state = self.state.lock().unwrap();
-        if state.busy() {
-            return json!({"ok":false,"code":"busy","error":"Detené la ejecución antes de cambiar de rama"});
-        }
-        let result = self.store.target(project, None, directory).and_then(|(p,_)| {
-            let _runtime = crate::git::CheckoutLease::runtime(&p.directory)?;
-            let _lease = crate::git::CheckoutLease::acquire(&p.directory)?;
-            crate::git::switch(&p.directory, branch)?;
-            Ok(json!({"ok":true,"directory":p.directory,"branch":model::branch(&p.directory),"head":crate::git::head(&p.directory)}))
-        });
-        result.unwrap_or_else(crate::error)
     }
 }
 pub(crate) struct FiniteOutcome {

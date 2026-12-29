@@ -1,4 +1,4 @@
-use crate::{engine::Engine, ipc, jobs::Jobs, model::Store};
+use crate::{applications::Applications, ipc, jobs::Jobs, model::Store};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -52,7 +52,7 @@ pub fn run() {
             return;
         }
     };
-    let engine = Engine::new(store);
+    let engine = Applications::new(store);
     let control = Arc::new(Mutex::new(Control {
         interactive: !temporary,
         closing: false,
@@ -63,7 +63,7 @@ pub fn run() {
         {
             let mut state = control.lock().unwrap();
             if state.closing {
-                if !engine.status().busy() && !jobs.busy() {
+                if !engine.busy() && !jobs.busy() {
                     break "close";
                 }
             } else if state.interactive {
@@ -72,12 +72,12 @@ pub fn run() {
                 // only on an explicit show / manual GUI launch.
                 crate::ui::run(engine.clone(), jobs.clone(), control.clone());
                 break "window_exit";
-            } else if engine.status().busy() || jobs.busy() || jobs.has_warm_daemon() {
+            } else if engine.busy() || jobs.busy() || jobs.has_warm_daemon() {
                 state.last_busy = Instant::now();
             } else if state.last_busy.elapsed() >= Duration::from_secs(2) {
                 // Keep the live result available if disk storage failed. Retry
                 // before retiring rather than losing a completed operation.
-                if let Err(error) = engine.status().persist(&engine.store) {
+                if let Err(error) = engine.flush_results() {
                     engine.note(format!(
                         "Cierre temporal pendiente: no se pudo guardar el resultado: {error}"
                     ));

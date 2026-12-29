@@ -199,13 +199,17 @@ pub(crate) fn pending_claim_mb(claim_mb: u64, used_bytes: u64) -> u64 {
     claim_mb.saturating_sub(used_bytes / (1024 * 1024))
 }
 
+pub(crate) fn reserve_mb(host: &HostResources, configured_mb: u64) -> u64 {
+    if host.total_ram_mb > 0 && host.total_ram_mb < 8192 {
+        configured_mb.min(host.total_ram_mb / 4)
+    } else {
+        configured_mb
+    }
+}
+
 fn budget_for(input: &BudgetInput, idle: u32) -> ResourceBudget {
     let free_cores = input.host.logical_cores.saturating_sub(input.active_cores).max(1);
-    let effective_reserve = if input.host.total_ram_mb > 0 && input.host.total_ram_mb < 8192 {
-        input.reserve_ram_mb.min(input.host.total_ram_mb / 4)
-    } else {
-        input.reserve_ram_mb
-    };
+    let effective_reserve = reserve_mb(&input.host, input.reserve_ram_mb);
     let (ram_per_fork_mb, source) = match input.historical_ram_per_fork_mb {
         Some(mb) if mb > 0 => (mb.max(MIN_RAM_PER_FORK_MB), "history".to_owned()),
         _ => (DEFAULT_RAM_PER_FORK_MB, "default".to_owned()),

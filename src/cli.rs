@@ -5,6 +5,31 @@ use std::time::Duration;
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|a| a[0] == name).map(|a| a[1].clone())
 }
+
+// A misspelled selector must never turn a targeted stop/restart into an
+// unscoped command. In particular, close ALWAYS means the whole owner.
+fn validate_control(cmd: &str, args: &[String]) -> crate::model::Result<()> {
+    let mut rest = args.iter();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(flag) = rest.next() {
+        let name = flag.as_str();
+        if !seen.insert(name) {
+            return Err(format!("Usá {name} una sola vez"));
+        }
+        match name {
+            "--json" => continue,
+            "--wait-ready" | "--wait" if cmd == "restart" => continue,
+            "--data-dir" => (),
+            "--operation" if cmd != "close" => (),
+            "--project" | "--path" | "--config" | "--port" | "--health-url" | "--timeout" if cmd == "restart" => (),
+            _ => return Err(format!("Opción inválida para {cmd}")),
+        }
+        if rest.next().is_none_or(|value| value.is_empty() || value.starts_with("--")) {
+            return Err(format!("Falta el valor de {name}"));
+        }
+    }
+    Ok(())
+}
 pub fn run() -> i32 {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--data-dir") {
@@ -32,7 +57,7 @@ pub fn run() -> i32 {
     if matches!(cmd, "help" | "--help" | "-h")
         || (cmd == "jobs" && args.get(1).is_some_and(|arg| arg == "help"))
         || options.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")) {
-        println!("Soma {} — agente y ventana comparten una ejecución\n\n  version [--json]\n  projects [--json]\n  add --path DIRECTORIO\n  configs --project ID\n  presets\n  apply-preset --project ID [--preset jvm-optimized|jvm-compact] [--from-config ID]\n  validate\n  config-path\n  status [--operation ID] [--health]\n  worktrees --path DIRECTORIO\n  branches --path DIRECTORIO\n  switch --path DIRECTORIO --branch RAMA\n  run --path DIRECTORIO [--config ID] [--reuse] [--wait-ready] [--health-url URL]\n  build --project ID [--config ID] [--wait]\n  wait --operation ID [--ready] [--timeout 600]\n  restart [--project ID] [--config ID]\n  stop [--operation ID]\n  logs [--operation ID] [--tail 200 | --after CURSOR] [--contains TEXTO]\n  jobs submit --path DIRECTORIO --config tests --kind test|build [--serial] [--wait] -- ARGUMENTOS_MAVEN\n  jobs configs --path DIRECTORIO\n  jobs list [--path DIR] [--state ESTADOS] [--limit N] [--history] [--summary]\n  jobs status|wait --job ID [--summary]\n  jobs logs --job ID [--tail N | --after CURSOR] [--contains TEXTO]\n  jobs doctor --path DIR [--config tests] [--require docker]\n  jobs config-clone --path DIR --from ID --to ID [--env-file FILE] [--to-data-dir DIR]\n  jobs release --job ID --participant ID\n  jobs cancel --job ID [--force]\n  show\n  close\n\nTodas las respuestas de operación son JSON. --data-dir PATH / SOMA_HOME cambia el almacenamiento.\nRun admite --project ID o --path y compila antes de iniciar. --reuse exige un build vigente.\n--wait espera la salida; --wait-ready espera la API. Stop con --operation rechaza un ID ajeno. El cierre de la ventana detiene sus procesos.", env!("CARGO_PKG_VERSION"));
+        println!("Soma {} — agentes y ventana comparten las ejecuciones por checkout\n\n  version [--json]\n  projects [--json]\n  add --path DIRECTORIO\n  configs --project ID\n  presets\n  apply-preset --project ID [--preset jvm-optimized|jvm-compact] [--from-config ID]\n  validate\n  config-path\n  status [--operation ID] [--health]\n  worktrees --path DIRECTORIO\n  branches --path DIRECTORIO\n  switch --path DIRECTORIO --branch RAMA\n  run --path DIRECTORIO [--config ID] [--reuse] [--wait-ready] [--health-url URL] [--port auto|fixed|N]\n  build --project ID [--config ID] [--wait]\n  wait --operation ID [--ready] [--timeout 600]\n  restart [--operation ID] [--project ID] [--config ID] [--port auto|fixed|N]\n  stop [--operation ID]\n  logs [--operation ID] [--tail 200 | --after CURSOR] [--contains TEXTO]\n  jobs submit --path DIRECTORIO --config tests --kind test|build [--serial] [--wait] -- ARGUMENTOS_MAVEN\n  jobs configs --path DIRECTORIO\n  jobs list [--path DIR] [--state ESTADOS] [--limit N] [--history] [--summary]\n  jobs status|wait --job ID [--summary]\n  jobs logs --job ID [--tail N | --after CURSOR] [--contains TEXTO]\n  jobs doctor --path DIR [--config tests] [--require docker]\n  jobs config-clone --path DIR --from ID --to ID [--env-file FILE] [--to-data-dir DIR]\n  jobs release --job ID --participant ID\n  jobs cancel --job ID [--force]\n  show\n  close\n\nTodas las respuestas de operación son JSON. --data-dir PATH / SOMA_HOME cambia el almacenamiento.\nRun admite --project ID o --path y compila antes de iniciar. --reuse exige un build vigente.\n--wait espera la salida; --wait-ready espera la API. status lista las operaciones activas y sus puertos. Con varias, usá --operation ID para stop, restart o status --health. El cierre de la ventana detiene sus procesos.", env!("CARGO_PKG_VERSION"));
         return 0;
     }
     if cmd == "jobs" {
@@ -40,10 +65,26 @@ pub fn run() -> i32 {
             return print(crate::error(error));
         }
     }
+    if matches!(cmd, "stop" | "restart" | "close") {
+        if let Err(error) = validate_control(cmd, &args[1..]) {
+            return print(crate::error(error));
+        }
+    }
     let store = Store::from_args();
-    if cmd == "status" && args.iter().any(|argument| argument == "--operation")
-        && flag(&args, "--operation").is_none_or(|value| value.starts_with("--")) {
-        return print(crate::error("Falta el valor de --operation"));
+    if matches!(cmd, "status" | "restart" | "wait" | "logs" | "run") {
+        for name in ["--operation", "--port", "--health-url", "--path", "--project", "--config"] {
+            let count = args.iter().filter(|s| s.as_str() == name).count();
+            if count > 1 || args.iter().any(|s| s.starts_with(&format!("{name}="))) {
+                return print(crate::error(format!("Usá {name} VALOR una sola vez")));
+            }
+            if count == 1 && flag(&args, name).is_none_or(|v| v.starts_with("--") || v.is_empty()) {
+                return print(crate::error(format!("Falta el valor de {name}")));
+            }
+        }
+        if let Some(port) = flag(&args, "--port") {
+            if !matches!(cmd, "run" | "restart") { return print(crate::error("--port solo se usa con run o restart")); }
+            if let Err(e) = crate::ports::Policy::parse(Some(&port)) { return print(crate::error(e)); }
+        }
     }
     if cmd == "logs" {
         for name in ["--operation", "--after", "--contains", "--tail"] {
@@ -127,7 +168,7 @@ pub fn run() -> i32 {
             let command=if matches!(cmd,"run"|"build"){"start_target"}else{cmd};
             let readiness=flag(&args,"--health-url").map(|url|crate::readiness::Readiness{url,timeout_seconds:timeout,json_field:Some("status".into()),expected:"UP".into()});
             let request=json!({"command":command,"mode":mode,"project":project,"config":flag(&args,"--config"),"directory":path,
-                "operation":flag(&args,"--operation"),"branch":flag(&args,"--branch"),"readiness":readiness,
+                "operation":flag(&args,"--operation"),"branch":flag(&args,"--branch"),"readiness":readiness,"port":flag(&args,"--port"),
                 "after":flag(&args,"--after"),"contains":flag(&args,"--contains"),"check_health":args.iter().any(|argument| argument == "--health"),
                 "tail":flag(&args,"--tail").and_then(|s|s.parse::<u64>().ok())});
             match ipc::request(&store,&request) {
@@ -139,6 +180,8 @@ pub fn run() -> i32 {
                 },Err(error) if cmd=="status"=>{
                     let mut value=crate::observation::offline_status(&store.home.join("logs"),"absent",&error.to_string());
                     value["config_file"]=json!(store.path());
+                    value["operations"]=json!([]);
+                    value["active_count"]=json!(0);
                     if request["check_health"]==true || request["operation"].is_string() {
                         value["ok"]=json!(false);value["code"]=json!("owner_unavailable");
                         value["error"]=json!("No se puede verificar la ejecución sin comunicación con su instancia Soma");
@@ -173,7 +216,7 @@ fn wait_for(store: &Store, id: &str, timeout: u64, ready: bool) -> Value {
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
     loop {
         let mut historical = false;
-        let response = match ipc::request(store, &json!({"command":"status"})) {
+        let response = match ipc::request(store, &json!({"command":"status","operation":id})) {
             Ok(v) => {
                 if v["status"]["operation_id"].as_str() != Some(id) {
                     if let Some(status) = crate::engine::Status::completed(store, id) {
@@ -207,6 +250,8 @@ fn wait_for(store: &Store, id: &str, timeout: u64, ready: bool) -> Value {
                 let error = state["error"].as_str().unwrap_or("");
                 let code = if error.starts_with("build_stale:") {
                     "build_stale"
+                } else if error.starts_with("port_busy:") {
+                    "port_busy"
                 } else if error.starts_with("checkout_busy:") {
                     "busy"
                 } else {

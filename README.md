@@ -4,6 +4,8 @@ Runner nativo para **Windows x64** pensado para compilar, ejecutar y testear apl
 
 GUI y CLI comparten un único dueño y una cola de trabajos Maven para reutilizar resultados y coordinar terminales y agentes sin duplicar builds ni saturar la máquina.
 
+Podés mantener varios backends abiertos en **proyectos o worktrees distintos**. Soma asigna puertos libres a las aplicaciones Spring Boot y muestra el consumo de RAM por ejecución. La capacidad disponible de la PC determina cuántas podés iniciar. Para reducir la memoria de cada JVM, probá el [perfil compacto](docs/portability.md).
+
 ## Instalar
 
 Con [Scoop](https://scoop.sh):
@@ -38,19 +40,24 @@ Los flags están en [presets/jvm-optimized.json](presets/jvm-optimized.json).
 2. Elegí **Carpeta** y seleccioná tu proyecto. Si tiene `pom.xml`, Soma prepara las configuraciones Java.
 3. Revisá **Abrir config** (JDK, JAR, `.env` y build) y elegí **Compilar y Run**.
 4. **Run build vigente** reutiliza el último build cuando el checkout y sus entradas no cambiaron. **Worktree** y **Rama** permiten cambiar dónde ejecutar.
+5. Para abrir otro backend, elegí **Nueva ejecución** y otro checkout. Volvé a cualquier ejecución desde el selector para ver sus logs o detenerla con **Stop**. Cerrar la ventana detiene todas las ejecuciones de esa instancia.
 
 ## Usar la CLI
 
 ```powershell
 soma-cli add --path C:\repos\mi-app
 soma-cli run --path C:\repos\mi-app --config jvm-optimized
+soma-cli run --path C:\repos\mi-app-otra-rama --config jvm-optimized
+soma-cli status
 soma-cli wait --operation ID --ready
 soma-cli status --operation ID --health
 soma-cli logs --operation ID --tail 100
 soma-cli stop --operation ID
 ```
 
-La CLI trabaja **sin abrir ventanas**: reutiliza el dueño del directorio de datos o inicia uno temporal que se cierra al quedar ocioso. `soma-cli show` abre la ventana del mismo proceso. Usá `--after CURSOR` en `logs` para leer solo lo nuevo sin repetir historial.
+El segundo `run` requiere un worktree existente. Guardá el `operation_id` que devuelve cada arranque. Consultá `status` para identificar el checkout y su puerto en `operations`. La guía de [ejecuciones simultáneas](CLI.md#ejecuciones-simultáneas) detalla puertos, memoria y servicios compartidos.
+
+La CLI trabaja **sin abrir ventanas** y reutiliza el dueño del directorio de datos o inicia uno temporal que se cierra al quedar ocioso. `soma-cli show` abre la ventana del mismo proceso. Usá `--after CURSOR` en `logs` para leer solo lo nuevo sin repetir historial.
 
 ## Compilar y probar con Maven
 

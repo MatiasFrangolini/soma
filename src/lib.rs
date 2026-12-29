@@ -4,6 +4,8 @@ pub mod resources;
 mod job_signal;
 pub mod cli;
 pub mod engine;
+mod applications;
+mod ports;
 pub mod git;
 pub mod ipc;
 pub mod jobs;

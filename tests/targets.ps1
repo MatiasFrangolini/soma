@@ -51,7 +51,11 @@ $configs=foreach($entry in @(@{id='http';mode='http';port=$port;delay=1200;ready
     if($entry.ready){$config.readiness=@{url="http://127.0.0.1:$port/health";timeout_seconds=2;json_field='status';expected='UP'};if($entry.port){$config.readiness.url="http://127.0.0.1:$($entry.port)/health"}else{$config.readiness.url="http://127.0.0.1:$port/health"};if($entry.id -eq 'http'){$config.readiness.timeout_seconds=30}}
     $config
 }
-$settings=@{schema_version=1;projects=@(@{id='probe';name='Target fixture';directory=$main;configs=@($configs)})}
+$managed=$configs[0]|ConvertTo-Json -Depth 10|ConvertFrom-Json -AsHashtable
+$managed.id='managed';$managed.name='Managed';$managed.run.args=@('managed','0','0')
+$managed.env=@{PORT=[string]$port};$managed.run.snapshot=$true
+$configs+=$managed
+$settings=@{schema_version=1;job_ram_reserve_mb=128;projects=@(@{id='probe';name='Target fixture';directory=$main;configs=@($configs)})}
 foreach($path in @($data,$otherData)){$settings|ConvertTo-Json -Depth 15|Set-Content (Join-Path $path 'projects.json')}
 $foreign=$null
 try{
@@ -182,11 +186,35 @@ public static class SomaTargetUi {
     $deadline=[DateTime]::UtcNow.AddSeconds(3)
     do{$disabled=-not [SomaTargetUi]::IsWindowEnabled([SomaTargetUi]::GetDlgItem($window,106));if($disabled){break};Start-Sleep -Milliseconds 50}while([DateTime]::UtcNow -lt $deadline)
     Assert ($disabled -and -not [SomaTargetUi]::IsWindowEnabled([SomaTargetUi]::GetDlgItem($window,132))) 'Native checkout selectors are disabled while an application is active'
-    Stop-Owned $state.operation_id
+    $firstId=$state.operation_id
+    Select-Combo 139 0
+    Assert ([SomaTargetUi]::IsWindowEnabled([SomaTargetUi]::GetDlgItem($window,106)) -and
+        ![SomaTargetUi]::IsWindowEnabled([SomaTargetUi]::GetDlgItem($window,113))) 'New execution unlocks the worktree chooser without exposing an ambiguous Stop'
+    Select-Combo 106 0
+    Select-Combo 102 ($configs.Count-1)
+    $null=[SomaTargetUi]::SendMessageW($window,0x111,[IntPtr]111,[IntPtr]::Zero)
+    $multiple=(Invoke-TargetRunner @('status')).Value
+    $second=$multiple.operations|Where-Object directory -eq $main
+    Assert ($multiple.active_count -eq 2 -and $second.config -eq 'managed') 'The same window starts the other worktree with the selected profile'
+    $secondReady=(Invoke-TargetRunner @('wait','--operation',$second.operation_id,'--ready','--timeout','30')).Value
+    Assert ($secondReady.ok -and $secondReady.status.port -ne $port -and
+        (Invoke-TargetRunner @('status','--operation',$firstId,'--health')).Value.health.state -eq 'healthy') 'Two worktrees of one project remain independently healthy'
+    Select-Combo 139 1
+    $statusText=[Text.StringBuilder]::new(1024)
+    $null=[SomaTargetUi]::ReadText([SomaTargetUi]::GetDlgItem($window,133),0xD,[IntPtr]$statusText.Capacity,$statusText)
+    Assert ($statusText.ToString().Contains('2 activas')) 'The native status identifies multiple live applications'
+    $view=[Text.StringBuilder]::new(65536)
+    $null=[SomaTargetUi]::ReadText([SomaTargetUi]::GetDlgItem($window,120),0xD,[IntPtr]$view.Capacity,$view)
+    Assert ($view.ToString().Contains('MODE=worktree-env') -and !$view.ToString().Contains('MODE=main-env')) 'The native viewer follows the selected operation only'
+    $null=[SomaTargetUi]::SendMessageW($window,0x111,[IntPtr]113,[IntPtr]::Zero)
+    $stopped=(Invoke-TargetRunner @('wait','--operation',$firstId,'--timeout','25')).Value
+    Assert ($stopped.code -eq 'stopped' -and (State).operation_id -eq $second.operation_id -and
+        (Invoke-TargetRunner @('status','--operation',$second.operation_id,'--health')).Value.health.state -eq 'healthy') 'Native Stop ends only the selected worktree'
+    Stop-Owned $second.operation_id
     foreach($width in @(780,1080,1440,1920)){
         $null=[SomaTargetUi]::SetWindowPos($window,[IntPtr]::Zero,30,30,$width,740,0x14)
         $client=[SomaTargetUi+RECT]::new();$null=[SomaTargetUi]::GetClientRect($window,[ref]$client)
-        foreach($id in @(101,102,103,104,105,106,110,111,112,113,114,115,120,121,122,123,124,132)){
+        foreach($id in @(101,102,103,104,105,106,110,111,112,113,114,115,120,121,122,123,124,132,139)){
             $control=[SomaTargetUi]::GetDlgItem($window,$id);$rect=[SomaTargetUi+RECT]::new();$null=[SomaTargetUi]::GetWindowRect($control,[ref]$rect);$null=[SomaTargetUi]::MapWindowPoints([IntPtr]::Zero,$window,[ref]$rect,2)
             if($rect.Left -lt 0 -or $rect.Top -lt 0 -or $rect.Right -gt $client.Right -or $rect.Bottom -gt $client.Bottom){throw "Control $id overflows at $width"}
         }

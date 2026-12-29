@@ -26,11 +26,23 @@ fn expected() -> String {
 pub struct Target {
     host: String,
     address: IpAddr,
-    port: u16,
+    pub(crate) port: u16,
     path: String,
     secure: bool,
 }
 impl Readiness {
+    pub(crate) fn set_port(&mut self, port: u16) -> Result<()> {
+        let target = self.target()?;
+        let (scheme, raw) = self.url.split_once("://").ok_or("URL readiness inválida")?;
+        let authority = raw.split('/').next().unwrap_or("");
+        let host = if authority.starts_with('[') {
+            &authority[..=authority.find(']').ok_or("Host readiness inválido")?]
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        self.url = format!("{scheme}://{host}:{port}{}", target.path);
+        self.target().map(|_| ())
+    }
     pub fn target(&self) -> Result<Target> {
         let (secure, raw) = if let Some(s) = self.url.strip_prefix("http://") {
             (false, s)

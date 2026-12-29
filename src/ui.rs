@@ -1,5 +1,6 @@
 use crate::{
-    engine::Engine,
+    applications::{Applications, Start},
+    engine::Status,
     ipc,
     model::Settings,
     wide,
@@ -42,6 +43,7 @@ const P_LABEL: i32 = 135;
 const C_LABEL: i32 = 136;
 const W_LABEL: i32 = 137;
 const B_LABEL: i32 = 138;
+const EXECUTION: i32 = 139;
 fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
 }
@@ -66,7 +68,7 @@ unsafe fn window_icons(window: HWND) {
     }
 }
 struct Ui {
-    engine: Arc<Engine>,
+    engine: Arc<Applications>,
     jobs: Arc<crate::jobs::Jobs>,
     owner: Arc<Mutex<crate::owner::Control>>,
     settings: Settings,
@@ -85,9 +87,13 @@ struct Ui {
     refreshing: bool,
     worktrees: Vec<crate::git::Worktree>,
     branches: Vec<String>,
+    choices: Vec<(Option<String>, String)>,
+    selected_operation: Option<String>,
+    composing: bool,
+    visible_key: Option<u64>,
 }
 impl Ui {
-    fn new(engine: Arc<Engine>, jobs: Arc<crate::jobs::Jobs>, owner: Arc<Mutex<crate::owner::Control>>) -> Self {
+    fn new(engine: Arc<Applications>, jobs: Arc<crate::jobs::Jobs>, owner: Arc<Mutex<crate::owner::Control>>) -> Self {
         unsafe {
             Self {
                 engine,
@@ -109,6 +115,10 @@ impl Ui {
                 refreshing: false,
                 worktrees: Vec::new(),
                 branches: Vec::new(),
+                choices: Vec::new(),
+                selected_operation: None,
+                composing: false,
+                visible_key: None,
             }
         }
     }
@@ -198,9 +208,10 @@ impl Ui {
             h,
             HINT,
             "STATIC",
-            "Un proyecto. Una ejecución. Control desde CLI.",
+            "Ejecución",
             0,
         );
+        self.create(h, EXECUTION, "COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL);
         self.create(h, P_LABEL, "STATIC", "Proyecto", 0);
         self.create(h, C_LABEL, "STATIC", "Config", 0);
         self.create(h, W_LABEL, "STATIC", "Worktree", 0);
@@ -385,7 +396,7 @@ impl Ui {
             }
             EnableWindow(
                 self.h(BRANCH),
-                (!self.engine.status().busy() && !self.branches.is_empty()) as i32,
+                (!self.engine.busy() && !self.branches.is_empty()) as i32,
             );
         }
     }
@@ -409,8 +420,9 @@ impl Ui {
                 1,
             );
         };
-        place(TITLE, pad, 14, 220, 38);
-        place(HINT, pad + 230, 27, (avail - 230).max(100), 22);
+        place(TITLE, pad, 14, 132, 38);
+        place(HINT, pad + 144, 27, 86, 22);
+        place(EXECUTION, pad + 232, 21, avail - 232, 320);
         place(P_LABEL, pad, 73, 82, 24);
         place(PROJECT, pad + 86, 68, (avail - 370).max(180), 300);
         place(FOLDER, w - pad - 268, 68, 142, 31);
@@ -450,6 +462,50 @@ impl Ui {
         place(PAUSE, w - pad - 338, footer, 164, 28);
         place(CLEAR, w - pad - 162, footer, 162, 28);
     }
+    unsafe fn execution(&mut self, entries: &[(u64, Status)]) -> Status {
+        // Keep Stop attached to the selected ID even if another agent starts a
+        // backend. "Nueva ejecución" unlocks the checkout controls explicitly.
+        let active = entries.iter().filter(|(_, s)| s.busy()).count();
+        if active == 0 { self.composing = false; }
+        if !self.composing && !entries.iter().any(|(_, s)| s.operation_id == self.selected_operation) {
+            self.selected_operation = entries.iter().rev().find(|(_, s)| s.busy())
+                .or_else(|| entries.last()).and_then(|(_, s)| s.operation_id.clone());
+        }
+        let mut choices = vec![(None, "Nueva ejecución".to_owned())];
+        for (_, s) in entries {
+            let checkout = s.directory.as_ref().and_then(|d| d.file_name())
+                .map(|d| d.to_string_lossy()).unwrap_or_default();
+            let port = s.port.map(|n| format!(":{n} · ")).unwrap_or_default();
+            let project = s.project.as_deref().unwrap_or("");
+            let path = if checkout.eq_ignore_ascii_case(project) { String::new() } else { format!(" · {checkout}") };
+            choices.push((s.operation_id.clone(), format!("{port}{project}{path} · {} · {}",
+                s.config.as_deref().unwrap_or(""), s.state)));
+        }
+        let combo = self.h(EXECUTION);
+        if choices != self.choices && SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) == 0 {
+            SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+            for (_, label) in &choices {
+                SendMessageW(combo, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
+            }
+            self.choices = choices;
+        }
+        if SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) == 0 {
+            let index = self.choices.iter().position(|(id, _)| *id == self.selected_operation).unwrap_or(0);
+            if SendMessageW(combo, CB_GETCURSEL, 0, 0) != index as isize {
+                SendMessageW(combo, CB_SETCURSEL, index, 0);
+            }
+        }
+        let selected = entries.iter().find(|(_, s)| s.operation_id == self.selected_operation);
+        let key = selected.map(|(key, _)| *key).or(self.composing.then_some(0));
+        if self.visible_key != key {
+            self.visible_key = key;
+            self.generation = u64::MAX;
+            self.search_at = 0;
+            self.paused = false;
+            self.text(PAUSE, "Pausar visor");
+        }
+        selected.map(|(_, state)| state.clone()).unwrap_or_default()
+    }
     unsafe fn refresh(&mut self, h: HWND) {
         // SetWindowText and selection messages synchronously notify the parent.
         // A continuously changing log must never recursively refresh the view.
@@ -457,7 +513,8 @@ impl Ui {
             return;
         }
         self.refreshing = true;
-        let state = self.engine.status();
+        let entries = self.engine.statuses();
+        let state = self.execution(&entries);
         let busy = state.busy();
         if busy {
             if let (Some(project), Some(directory)) = (&state.project, &state.directory) {
@@ -487,8 +544,11 @@ impl Ui {
                 }
             }
         }
-        let title = format!(
-            "{}  {} · {}{}",
+        let occupied = entries.iter().any(|(_, s)| s.busy() && s.directory == self.selected_directory());
+        let port = state.port.map(|p| format!(" :{p}")).unwrap_or_default();
+        let memory = state.private_working_set_bytes.map(|n| format!(" · {} MiB", n / 1048576)).unwrap_or_default();
+        let mut title = format!(
+            "{}  {}{port}{memory} · {}{}",
             if self.closing {
                 "Cerrando"
             } else {
@@ -496,6 +556,7 @@ impl Ui {
             },
             state.project.as_deref().unwrap_or(""),
             match state.readiness.as_str() {
+                _ if !busy => &state.phase,
                 "ready" => "API lista",
                 "pending" => "Esperando API",
                 "timed_out" => "API sin confirmar",
@@ -505,26 +566,34 @@ impl Ui {
                 .error
                 .as_ref()
                 .map(|e| format!(" · {e}"))
-                .unwrap_or_else(|| format!(" · {}", state.phase))
+                .unwrap_or_default()
         );
+        let active = entries.iter().filter(|(_, s)| s.busy()).count();
+        if active > 1 {
+            title.push_str(&format!("    |    {active} activas"));
+            if let Some(bytes) = Applications::total_bytes(entries.iter().map(|(_, s)| s)) {
+                title.push_str(&format!(" · {} MiB en total", bytes / 1048576));
+            }
+        }
         if title != self.last_status {
             self.text(STATUS, &title);
             self.last_status = title;
-            for id in [BUILD, RUN, REUSE, PROJECT, CONFIG, WORKTREE, FOLDER] {
-                EnableWindow(self.h(id), (!busy && !self.closing) as i32);
-            }
-            EnableWindow(
-                self.h(BRANCH),
-                (!busy && !self.closing && !self.branches.is_empty()) as i32,
-            );
-            EnableWindow(self.h(STOP), busy as i32);
         }
+        for id in [PROJECT, CONFIG, WORKTREE, FOLDER] {
+            EnableWindow(self.h(id), (!busy && !self.closing) as i32);
+        }
+        for id in [BUILD, RUN, REUSE] {
+            EnableWindow(self.h(id), (!busy && !occupied && !self.closing) as i32);
+        }
+        EnableWindow(self.h(BRANCH), (!busy && !occupied && !self.closing && !self.branches.is_empty()) as i32);
+        EnableWindow(self.h(STOP), (busy && !self.closing && state.state != "stopping") as i32);
         if !self.paused {
             let logs = self.engine.logs.lock().unwrap();
-            if logs.generation != self.generation && logs.generation != 0 {
-                self.generation = logs.generation;
-                self.displayed = logs.snapshot();
-                drop(logs);
+            let changed = logs.generation != self.generation && logs.generation != 0
+                && logs.update_view(self.visible_key, &mut self.displayed);
+            self.generation = logs.generation;
+            drop(logs);
+            if changed {
                 let shown = self
                     .displayed
                     .replace("\r\n", "\n")
@@ -539,7 +608,7 @@ impl Ui {
             }
         }
         self.refreshing = false;
-        if self.closing && !busy && !self.jobs.busy() {
+        if self.closing && !self.engine.busy() && !self.jobs.busy() {
             DestroyWindow(h);
         }
     }
@@ -557,12 +626,22 @@ impl Ui {
         if self.refreshing {
             return;
         }
+        if id == EXECUTION && notification == CBN_SELCHANGE {
+            let index = SendMessageW(self.h(EXECUTION), CB_GETCURSEL, 0, 0);
+            if let Some((selected, _)) = self.choices.get(index as usize) {
+                self.selected_operation = selected.clone();
+                self.composing = selected.is_none();
+                self.refresh(h);
+            }
+            return;
+        }
         if id == PROJECT && notification == CBN_SELCHANGE {
             self.project_changed();
+            self.refresh(h);
             return;
         }
         if id == WORKTREE && notification == CBN_SELCHANGE {
-            if !self.engine.status().busy() {
+            if IsWindowEnabled(self.h(WORKTREE)) != 0 {
                 if let (Some((project, _)), Some(directory)) =
                     (self.selected(), self.selected_directory())
                 {
@@ -571,6 +650,7 @@ impl Ui {
                     }
                 }
                 self.checkout_changed();
+                self.refresh(h);
             }
             return;
         }
@@ -649,20 +729,15 @@ impl Ui {
             LOGS => self.open(&self.engine.store.home.join("logs")),
             BUILD | RUN | REUSE => {
                 if let Some((p, Some(c))) = self.selected() {
-                    let result = self.engine.start_at(
-                        &p,
-                        Some(&c),
-                        if id == BUILD {
-                            "build"
-                        } else if id == REUSE {
-                            "reuse"
-                        } else {
-                            "run"
-                        },
-                        self.selected_directory().as_deref(),
-                        None,
-                    );
-                    if result["ok"] != true {
+                    let result = self.engine.start(Start {
+                        project: Some(p), config: Some(c), directory: self.selected_directory(),
+                        mode: match id { BUILD => "build", REUSE => "reuse", _ => "run" }.into(),
+                        ..Default::default()
+                    }, None);
+                    if result["ok"] == true {
+                        self.composing = false;
+                        self.selected_operation = result["operation_id"].as_str().map(str::to_owned);
+                    } else {
                         self.engine
                             .note(result["error"].as_str().unwrap_or("No se pudo iniciar"));
                     }
@@ -672,7 +747,9 @@ impl Ui {
                 }
             }
             STOP => {
-                self.engine.stop();
+                if let Some(id) = self.selected_operation.as_deref() {
+                    self.engine.stop(Some(id));
+                }
             }
             TERMINAL => {
                 if let Some(directory) = self.selected_directory() {
@@ -697,7 +774,7 @@ impl Ui {
                 );
             }
             CLEAR => {
-                self.engine.logs.lock().unwrap().clear();
+                self.engine.logs.lock().unwrap().clear(self.visible_key);
                 self.displayed.clear();
                 self.text(LOG_VIEW, "");
             }
@@ -790,7 +867,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             ui.owner.lock().unwrap().closing = true;
             ui.closing = true;
             ui.jobs.shutdown();
-            ui.engine.stop();
+            ui.engine.shutdown();
             ui.refresh(h);
             0
         }
@@ -899,7 +976,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
         _ => DefWindowProcW(h, msg, w, l),
     }
 }
-pub(crate) fn run(engine: Arc<Engine>, jobs: Arc<crate::jobs::Jobs>, owner: Arc<Mutex<crate::owner::Control>>) {
+pub(crate) fn run(engine: Arc<Applications>, jobs: Arc<crate::jobs::Jobs>, owner: Arc<Mutex<crate::owner::Control>>) {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);

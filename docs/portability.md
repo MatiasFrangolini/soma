@@ -2,6 +2,19 @@
 
 Los ejecutables publicados contienen los mismos controles de Windows, IPC, procesos, logs y trabajos para cualquier usuario de Windows x64. No necesitan el nombre de cuenta, rutas ni herramientas de IA del desarrollador. Los cambios de código llegan a terceros cuando se compila y publica una versión nueva y esos usuarios la instalan; descargar el código fuente requiere compilarlo.
 
+## JVM compacta
+
+Para tener varias aplicaciones de desarrollo abiertas, probá este perfil opcional en una de ellas. Conservá el perfil de origen para comparar y volver a usarlo cuando necesites más memoria o concurrencia.
+
+```powershell
+soma-cli apply-preset --project ID --from-config local --preset jvm-compact
+soma-cli run --project ID --config jvm-compact
+```
+
+El perfil limita el heap a 640 MiB y le indica a HotSpot que dimensione sus grupos de hilos para dos procesadores. Esto también puede cambiar el paralelismo de la aplicación. G1 comprueba cada 10 segundos si puede recuperar memoria en reposo. Medí el consumo de CPU y las pausas bajo tu carga. Si necesitás más heap para exportaciones u otras operaciones grandes, elegí el perfil de origen.
+
+Al crear la configuración, Soma incluye los encabezados compactos de objetos si detecta un JDK explícito de versión 25 o posterior. Si después cambiás a un JDK anterior, quitá `-XX:+UseCompactObjectHeaders` de esa configuración. Con Java resuelto por PATH o de versión desconocida, el perfil omite esa opción. El ZIP incluye los argumentos en `presets/jvm-compact.json`.
+
 ## JVM optimizada
 
 El preset público `presets/jvm-optimized.json` contiene únicamente su ID, nombre y argumentos JVM. Está integrado en ambos ejecutables y también se incluye como JSON en el ZIP. Registrar un proyecto Maven ofrece **Local** y **JVM optimizada**. Local conserva la JVM sin ajustes adicionales; el preset se elige explícitamente en el selector de configuraciones o con `--config jvm-optimized`.

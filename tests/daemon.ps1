@@ -10,6 +10,12 @@ $bin=Join-Path $Workspace 'bin'
 New-Item -ItemType Directory -Path $data,$fixture,$bin -Force|Out-Null
 $env:SOMA_HOME=$data
 $env:PATH="$bin;$env:PATH"
+$env:USERPROFILE=$Workspace
+$env:MVND_HOME=$Workspace
+foreach($key in 'MVND_PROPERTIES_PATH','MVND_OPTS','MAVEN_OPTS','MAVEN_ARGS','JAVA_TOOL_OPTIONS','JDK_JAVA_OPTIONS'){
+    Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+}
+$mvn=New-Item -ItemType Directory -Path (Join-Path $Workspace '.mvn')
 function Assert([bool]$Condition,[string]$Description){if(-not $Condition){throw "FAIL: $Description"};Write-Output "PASS: $Description"}
 function Call([string[]]$Arguments){
     $raw=& $cli @Arguments
@@ -25,7 +31,7 @@ function Wait-Until([scriptblock]$Condition){
 }
 function Run([string]$Config,[string[]]$Extra=@(),[string]$Kind='build'){
     $result=(Call (@('jobs','submit','--path',$fixture,'--config',$Config,'--kind',$Kind,'--wait','--summary')+$Extra+@('--','compile'))).Value
-    [pscustomobject]@{State=$result.state;Daemon=[int](Get-Content (Join-Path $fixture 'daemon.pid'));Args=(Get-Content (Join-Path $fixture 'last-args.txt') -Raw)}
+    [pscustomobject]@{State=$result.state;Branch=$result.branch;Head=$result.head;Daemon=[int](Get-Content (Join-Path $fixture 'daemon.pid'));Args=(Get-Content (Join-Path $fixture 'last-args.txt') -Raw)}
 }
 
 Set-Content (Join-Path $fixture 'pom.xml') '<project><modelVersion>4.0.0</modelVersion><groupId>dev.soma</groupId><artifactId>daemon</artifactId><version>1</version></project>'
@@ -55,16 +61,29 @@ $configs+=@{id='other';name='other';jdk=$Jdk;env=@{SOMA_TEST_MODE='pass';DB_URL=
 
 try{
     Assert ((Call @('validate')).Value.ok) 'Configuration with maven_daemon validates'
+    git -C $fixture init -q -b fixture/daemon
+    if($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $fixture '.git/HEAD'))){throw 'Could not initialize Git fixture'}
     $first=Run 'pass'
+    Assert ($first.Branch -eq 'fixture/daemon' -and -not $first.Head) 'A branch without a commit is still identified'
+    Assert ($first.Args -match '(^| )-Dmvnd\.maxLostKeepAlive=150( |$)') 'Managed mvnd gets a larger missed heartbeat budget'
     Start-Sleep 3
     Assert ($first.State -eq 'completed' -and (Alive $first.Daemon)) 'A finished job keeps its Maven daemon past the temporary owner grace period'
+    git -C $fixture -c user.name=Soma -c user.email=fixture@example.invalid commit -q --no-gpg-sign --allow-empty -m fixture
+    if($LASTEXITCODE -ne 0){throw 'Could not commit Git fixture'}
+    $sha=git -C $fixture rev-parse HEAD
     $second=Run 'pass'
+    Assert ($second.Branch -eq 'fixture/daemon' -and $second.Head -eq $sha) 'The job identifies the current branch and commit'
     Assert ($second.State -eq 'completed' -and $second.Daemon -eq $first.Daemon) 'The next job reuses the same daemon'
-    Assert ((Run 'other').Daemon -ne $first.Daemon) 'A configuration with a different environment gets its own daemon'
+    git -C $fixture switch -q --detach
+    $other=Run 'other'
+    Assert ($other.Branch -eq 'HEAD detached' -and $other.Head -eq $sha) 'A detached checkout retains its commit'
+    Assert ($other.Daemon -ne $first.Daemon) 'A configuration with a different environment gets its own daemon'
 
     $fail=Run 'fail'
     Assert ($fail.State -eq 'failed' -and (Run 'fail').Daemon -eq $fail.Daemon) 'A failed build keeps the daemon for the next attempt'
+    Set-Content (Join-Path $mvn.FullName 'mvnd.properties') 'mvnd.maxLostKeepAlive = 600'
     $serial=Run 'pass' @('--serial') 'test'
+    Assert ($serial.State -eq 'completed' -and $serial.Args -notmatch 'mvnd\.maxLostKeepAlive' -and $serial.Args -match 'mvnd\.daemonStorage') 'A registered submodule inherits the reactor heartbeat without losing daemon isolation'
     Assert ($serial.Args -match '(^| )-T 1( |$)') '--serial limits mvnd to one thread'
 
     $leak=Run 'leak'

@@ -44,7 +44,16 @@ if($LASTEXITCODE){throw 'Fixture packaging failed'}
 $projects=foreach($i in 1..6){
     $dir=(New-Item -ItemType Directory -Path "$Workspace/project $i").FullName
     Copy-Item "$Workspace/fixture.jar" $dir
-    Set-Content "$dir/.env" @("PORT=$port","SERVER_PORT=$port","SOMA_MODE=marker-$i")
+    if($i -eq 6){
+        # Represent the executable Boot JAR layout without a network dependency.
+        # This checkout has no port, profile or Actuator URL to guide detection.
+        New-Item -ItemType Directory -Path "$Workspace/layout/org/springframework/boot/loader" -Force|Out-Null
+        & "$Jdk/bin/jar.exe" --update --file "$dir/fixture.jar" -C "$Workspace/layout" org
+        if($LASTEXITCODE){throw 'Boot fixture packaging failed'}
+        Set-Content "$dir/.env" "SOMA_MODE=marker-$i"
+    }else{
+        Set-Content "$dir/.env" @("PORT=$port","SERVER_PORT=$port","SOMA_MODE=marker-$i")
+    }
     $config=@{id='compact';name='Compact';jdk=$Jdk;env_file='.env';inputs=@('fixture.jar');
         build=@{executable='cmd.exe';args=@('/d','/c','exit','0')};
         run=@{kind='java_jar';snapshot=$true;artifact='fixture.jar';jvm_args=@('-Xmx48m','-XX:ActiveProcessorCount=2');args=@('managed','0','0')};
@@ -54,6 +63,7 @@ $projects=foreach($i in 1..6){
 $settings=@{schema_version=1;job_ram_reserve_mb=128;projects=@($projects)}
 $settings|ConvertTo-Json -Depth 10|Set-Content "$data/projects.json"
 $hash=(Get-FileHash "$data/projects.json").Hash
+$envHashes=@(Get-FileHash "$Workspace/project */.env" | ForEach-Object Hash)
 $ids=@()
 try {
     foreach($i in 1..6){
@@ -86,7 +96,7 @@ try {
         }
     }
     Assert ($hash -eq (Get-FileHash "$data/projects.json").Hash -and
-        @(Get-ChildItem "$Workspace/project */.env"|Where-Object {(Get-Content $_)[0] -ne "PORT=$port"}).Count -eq 0) 'Runtime ports and interleaved logs stay scoped to their operation'
+        !(Compare-Object $envHashes @(Get-FileHash "$Workspace/project */.env" | ForEach-Object Hash))) 'Runtime ports and interleaved logs stay scoped to their operation'
     foreach($command in @(@('stop'),@('restart'),@('status','--health'))){
         Assert ((Invoke-App $command).code -eq 'operation_required') "Ambiguous $command is refused"
     }
@@ -104,8 +114,7 @@ try {
     Assert ((Invoke-App @('stop','--operation',$ids[1])).code -eq 'operation_replaced' -and
         (Invoke-App @('status','--operation',$ids[1],'--health')).code -eq 'operation_replaced' -and
         (Invoke-App @('status','--operation',$new.operation_id,'--health')).health.state -eq 'healthy') 'A completed restart rejects controls for the previous ID'
-    $null=Invoke-App @('stop','--operation',$ids[0])
-    $finished=Invoke-App @('wait','--operation',$ids[0],'--timeout','20')
+    $finished=Invoke-App @('stop','--operation',$ids[0],'--wait','--timeout','20')
     Assert ($finished.code -eq 'stopped' -and (Invoke-App @('status')).active_count -eq 5 -and
         (Get-Health $runs[5].port).pid -eq $pids[5]) 'Stopping one application preserves the other five'
     $conflict=Invoke-App @('run','--project','app-1','--reuse','--port',[string]$new.port,'--wait-ready','--timeout','20')

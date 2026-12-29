@@ -4,6 +4,7 @@ use crate::{
 };
 use std::{
     collections::BTreeMap,
+    io::Read,
     net::{Ipv4Addr, Ipv6Addr, TcpListener},
 };
 use windows_sys::Win32::{Foundation::*, System::Threading::CreateMutexW};
@@ -88,13 +89,13 @@ impl Lease {
         Some(lease)
     }
 
-    fn acquire(policy: Policy, preferred: u16) -> Result<Self> {
+    fn acquire(policy: Policy, preferred: u16, management: Option<u16>) -> Result<Self> {
+        let available = |port| Self::try_port(port).filter(|lease| Some(lease.port) != management);
         if let Policy::Exact(port) = policy {
-            return Self::try_port(port)
-                .ok_or_else(|| format!("port_busy: el puerto {port} no está disponible"));
+            return available(port).ok_or_else(|| format!("port_busy: el puerto {port} no está disponible"));
         }
-        Self::try_port(preferred)
-            .or_else(|| (0..16).find_map(|_| Self::try_port(0)))
+        available(preferred)
+            .or_else(|| (0..16).find_map(|_| available(0)))
             .ok_or_else(|| "port_busy: Windows no pudo asignar un puerto libre".into())
     }
 }
@@ -102,6 +103,21 @@ impl Lease {
 fn server_arg(arg: &str) -> Option<&str> {
     arg.strip_prefix("--server.port=")
         .or_else(|| arg.strip_prefix("-Dserver.port="))
+}
+
+fn spring_boot_jar(command: &CommandSpec) -> bool {
+    // The Spring Boot Maven plugin writes the loader entries before the
+    // application and its dependencies. ZIP entry names are uncompressed.
+    const LOADER: &[u8] = b"org/springframework/boot/loader/";
+    let Some(pair) = command.args.windows(2).find(|pair| pair[0] == "-jar") else {
+        return false;
+    };
+    let Ok(jar) = std::fs::File::open(&pair[1]) else {
+        return false;
+    };
+    let mut header = Vec::new();
+    jar.take(64 * 1024).read_to_end(&mut header).is_ok()
+        && header.windows(LOADER.len()).any(|name| name == LOADER)
 }
 
 // Called only for the runtime, after the build stamp has been checked. Neither
@@ -120,7 +136,19 @@ pub(crate) fn assign(
         .transpose()?;
     let argument = command.args.iter().rev().find_map(|a| server_arg(a));
     let server = argument.or_else(|| env.get("SERVER_PORT").map(String::as_str));
+    let management = command
+        .args
+        .iter()
+        .rev()
+        .find_map(|arg| {
+            arg.strip_prefix("--management.server.port=")
+                .or_else(|| arg.strip_prefix("-Dmanagement.server.port="))
+        })
+        .or_else(|| env.get("MANAGEMENT_SERVER_PORT").map(String::as_str))
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|port| *port > 0);
     let spring = server.is_some()
+        || management.is_some()
         || env.contains_key("SPRING_PROFILES_ACTIVE")
         || readiness.as_ref().is_some_and(|r| r.url.contains("/actuator/"));
     let configured = server
@@ -129,17 +157,19 @@ pub(crate) fn assign(
     if policy == Policy::Configured
         || (policy == Policy::Default
             && (!matches!(config.run, RunSpec::JavaJar { .. })
-                || (!spring && configured.is_none())
+                || (!spring && configured.is_none() && !spring_boot_jar(command))
                 || configured == Some(0)))
     {
         return Ok(None);
     }
-    let preferred = previous.or(configured).or(health_port).unwrap_or(8080);
-    let lease = Lease::acquire(policy, preferred)?;
+    let separate = management.filter(|port| Some(*port) != configured);
+    let http_health = health_port.filter(|port| Some(*port) != separate);
+    let preferred = previous.or(configured).or(http_health).unwrap_or(8080);
+    let lease = Lease::acquire(policy, preferred, separate)?;
     let port = lease.port.to_string();
     if let Some(spec) = readiness {
         // A separately configured management endpoint is not the HTTP port.
-        if configured.is_none() || configured == health_port {
+        if http_health.is_some() && (configured.is_none() || configured == http_health) {
             spec.set_port(lease.port)?;
         }
     }
@@ -161,7 +191,7 @@ mod tests {
 
     #[test]
     fn an_unbound_reservation_excludes_peers_and_updates_spring_arguments_and_health() {
-        let held = Lease::acquire(Policy::Auto, 0).unwrap();
+        let held = Lease::acquire(Policy::Auto, 0, None).unwrap();
         let port = held.port;
         let app: Config = serde_json::from_value(json!({
             "id":"app","name":"App","run":{"kind":"java_jar","artifact":"app.jar"}
@@ -218,7 +248,47 @@ mod tests {
             format!("https://[::1]:{next}/actuator/health?full=1")
         );
         drop(held);
-        assert!(Lease::acquire(Policy::Exact(port), 0).is_ok());
+        assert!(Lease::acquire(Policy::Exact(port), 0, None).is_ok());
+    }
+
+    #[test]
+    fn explicit_actuator_port_is_never_used_as_the_implicit_http_port() {
+        let app: Config = serde_json::from_value(json!({
+            "id":"app","name":"App","run":{"kind":"java_jar","artifact":"app.jar"}
+        }))
+        .unwrap();
+        for source in ["env", "-Dmanagement.server.port=", "--management.server.port="] {
+            let (management, pinned) = {
+                let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                (
+                    first.local_addr().unwrap().port(),
+                    second.local_addr().unwrap().port(),
+                )
+            };
+            let url = format!("http://127.0.0.1:{management}/actuator/health");
+            let mut env = BTreeMap::new();
+            let mut cmd = CommandSpec {
+                executable: "java".into(),
+                directory: None,
+                args: vec![],
+            };
+            if source == "env" {
+                env.insert("MANAGEMENT_SERVER_PORT".into(), management.to_string());
+            } else {
+                cmd.args.push(format!("{source}{management}"));
+            }
+            for policy in [Policy::Default, Policy::Exact(pinned)] {
+                let mut health = Some(serde_json::from_value(json!({"url":url})).unwrap());
+                let mut environment = env.clone();
+                let lease = assign(policy, None, &app, &mut cmd, &mut environment, &mut health)
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(lease.port, management);
+                assert_eq!(health.unwrap().url, url);
+                assert_eq!(environment["SERVER_PORT"], lease.port.to_string());
+            }
+        }
     }
 
     #[test]
